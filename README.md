@@ -101,6 +101,15 @@ sources and the published charts, not yet against a live rc3 cluster:
 Run `deploy/preflight.sh` on an rc3 cluster before trusting any of this on
 stage; it prints the kagent version and the parking budget it found.
 
+**kagent Enterprise 2026.11.1** (chart
+`oci://us-docker.pkg.dev/solo-public/kagent-enterprise-helm/charts/kagent-enterprise`
+`2026.11.1`, Substrate enterprise `1.0.0-ff3be686`) was run live on kind on
+2026-12-10 with an OIDC issuer: board, chat and a measurement window. The
+protos Scope encodes against are byte-identical to rc3's, and so are the
+`/api` gRPC-Web prefix and the `/agents/` A2A route. Agents and Harnesses are
+still `agents.api.kagent.dev` and `harnesses.api.kagent.dev`. The difference
+is sign-in: see [Signing in to kagent Enterprise](#signing-in-to-kagent-enterprise).
+
 Scope 0.1 (git history before this port) targets kagent 0.10 + Substrate 0.0.9.
 Pointed at a 0.10 controller this build detects it and draws the board
 read-only with a warning.
@@ -182,6 +191,340 @@ Regenerate the schema for another release with
 (see the script header for building the descriptor set from kagent's `proto/`).
 The checked-in schema is from kagent `v1.0.0-rc3`; rc2's differs only by
 `DeleteSessionRequest.force`, so one file serves both.
+
+## Signing in to kagent Enterprise
+
+A kagent Enterprise controller with an OIDC issuer (`enterprise.oidc.issuer`)
+answers its API (gRPC-Web under `/api`, A2A under `/agents`) only for a
+caller with `Authorization: Bearer <access token>`. OSS kagent takes no token
+and reads `X-User-Id`, which Scope keeps sending when no token source is set.
+The controller checks three things in the token:
+
+- `iss` is the controller's issuer. JWTs are verified against the issuer's
+  keys. A token that is not a JWT goes to the issuer's introspection endpoint.
+- `aud` includes one of `enterprise.oidc.allowedAudiences` (chart default
+  `kagent-enterprise-api`).
+- The groups claim (`enterprise.rbac.groupsClaim`, default `Groups`) and the
+  user claim (`enterprise.rbac.userClaim`, default `sub`) match an
+  `EnterpriseKagentRBACPolicy` that grants what Scope reads (below).
+
+Read a cluster's settings before configuring Scope:
+
+```bash
+kubectl -n kagent get configmap kagent-enterprise-config -o jsonpath='{.data.OIDC_ISSUER}{"\n"}{.data.OIDC_CLI_CLIENT_ID}{"\n"}{.data.OIDC_ALLOWED_AUDIENCES}{"\n"}'
+kubectl -n kagent get configmap kagent-enterprise-controller-env -o jsonpath='{.data.MANAGEMENT_RBAC_GROUPS_CLAIM}{" "}{.data.MANAGEMENT_RBAC_USER_CLAIM}{"\n"}'
+```
+
+The first prints the issuer, the public client that `kagent auth login` uses
+(empty if none is set), and the allowed audiences. The second prints the
+groups and user claims.
+
+### Token sources
+
+Scope picks one source from the environment, in this order. Set one.
+
+| Source | Env | Renewal | Use it when |
+| --- | --- | --- | --- |
+| Token file | `KAGENT_TOKEN_FILE=<path>` | re-read whenever the file changes, and after any 401 | something else (a sidecar, a cron job, your own CLI) keeps a fresh access token in a file |
+| Static token | `KAGENT_TOKEN=<access token>` | none | a quick check; it stops working when the token expires |
+| Device sign-in | `KAGENT_OIDC_ISSUER`, `KAGENT_OIDC_CLIENT_ID` (a public client) | refresh token, stored in a 0600 file | a person signs in once in a browser and Scope renews for hours or days. Recommended for long windows |
+| Client credentials | the two above plus `KAGENT_OIDC_CLIENT_SECRET` or `KAGENT_OIDC_CLIENT_SECRET_FILE` | a new token before each one expires | a service client that the IdP puts in the Scope group |
+| Bundled development IdP | `KAGENT_AUTOAUTH_URL=<url>` | every 4 minutes | an Enterprise install with no issuer (its built-in development sign-in) |
+
+Device sign-in and client credentials read `<issuer>/.well-known/openid-configuration`
+for the token and device authorization endpoints. Other settings:
+
+| Env | Default | |
+| --- | --- | --- |
+| `KAGENT_OIDC_SCOPES` | `openid offline_access` (device), none (client credentials) | scopes requested |
+| `KAGENT_OIDC_TOKEN_CACHE` | `~/.config/substrate-scope/oidc-<hash>.json` | where device sign-in keeps its refresh token (mode 0600); `off` keeps it in memory only |
+| `KAGENT_OIDC_AUDIENCE` | unset | sent as an `audience` parameter, for IdPs that pick the token audience that way |
+| `KAGENT_OIDC_TOKEN_URL` / `KAGENT_OIDC_DEVICE_AUTHORIZATION_URL` | from discovery | override the discovered endpoints |
+| `KAGENT_OIDC_EXPECT_AUD` | `kagent-enterprise-api` | Scope warns when a JWT lacks this audience; empty turns the warning off |
+| `KAGENT_OIDC_GROUPS_CLAIM` | `Groups` | the claim Scope shows as groups (display only) |
+
+When the controller refuses a token (gRPC status Unauthenticated, HTTP 401),
+Scope drops it and retries the call once with a fresh one, at most once every
+30 seconds, so a token the controller will never accept does not turn into a
+stream of new ones. While a token source has no token (a sign-in is pending,
+or the IdP is down), Scope sends the controller nothing and the banner says
+why. A refused sign-in (denied, or a misconfigured client) waits a minute
+before Scope asks the IdP for a new code. The board shows
+the caller under the title (`auth device: scope [scope-readers]`, as the
+controller reports it through `SystemService/GetCurrentUser`), and `/status`
+has an `auth` object with the source, state, claims and expiry. Scope never
+logs or serves the token itself. An IdP with a private CA needs
+`NODE_EXTRA_CA_CERTS=<ca.pem>` for Node to trust it.
+
+### What the IdP needs
+
+- The controller and the machine running Scope must reach the issuer at the
+  same URL, because the controller compares the token's `iss` with its own
+  `enterprise.oidc.issuer`.
+- The access token (the ID token is not enough) needs `aud` with
+  `kagent-enterprise-api` or another value from
+  `enterprise.oidc.allowedAudiences`, the groups claim (`Groups` by default)
+  with the group your RBAC policy names, and `sub` for the user.
+- Device sign-in needs a public client with the device authorization grant
+  turned on. The client in `enterprise.oidc.cli.clientId` (the one
+  `kagent auth login` uses) works if the IdP issues it refresh tokens. A window
+  longer than the IdP's session lifetime also needs offline refresh tokens
+  (`offline_access`) allowed for the user and client. Without them, set
+  `KAGENT_OIDC_SCOPES=openid`; a refresh then lasts only as long as the IdP
+  session, and Scope asks for a new sign-in when it ends.
+- Client credentials need a confidential client whose service identity
+  carries the Scope group in the groups claim. If the IdP cannot add groups to
+  a service identity, grant the policy to its `sub` instead (`attribute: user`).
+- A token file or static token can be any access token with the same claims.
+
+### The RBAC policy Scope needs
+
+Scope reads the Substrate inventory, the WorkerPools, the Agents and the
+Session list. This policy grants those reads, and nothing else, to the IdP group
+`scope-readers`:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: kagent-enterprise.solo.io/v1alpha1
+kind: EnterpriseKagentRBACPolicy
+metadata:
+  name: scope-readers
+  namespace: kagent
+spec:
+  principals:
+  - all:
+    - attribute: groups
+      values: [scope-readers]
+  grants:
+  - {name: system-summary, resource: "kagent:system-summary", accessLevel: view}
+  - {name: substrate-actors, resource: "kagent:substrate-actors", accessLevel: view}
+  - {name: substrate-actor-templates, resource: "kagent:substrate-actor-templates", accessLevel: view}
+  - {name: substrate-workers, resource: "kagent:substrate-workers", accessLevel: view}
+  - {name: worker-pools, resource: "kagent:worker-pools", accessLevel: view}
+  - {name: agents, resource: "kagent:agents", accessLevel: view}
+  - {name: sessions, resource: "kagent:sessions", accessLevel: view}
+  - {name: sessions-all-creators, resource: "kagent:sessions-all-creators", accessLevel: view}
+EOF
+kubectl -n kagent get enterprisekagentrbacpolicies scope-readers -o jsonpath='{.status.conditions[0].reason}{"\n"}'
+```
+
+The last command prints `Accepted` once the controller has compiled the
+policy.
+
+- The first five grants are what a measurement window needs. Enterprise
+  returns only the actors, workers and pools a caller is granted, and Scope
+  cannot tell a narrow grant from a small fleet. Keep these grants unscoped,
+  or scoped to every pool you measure. The window export records who measured
+  (`kagent API read as ...`).
+- `agents` and the two `sessions` grants feed the agent drawers and the
+  sessions view. Without them the board still draws pools and actors.
+- The board's chat box, SURGE and `stimulate.mjs` send chats. Those also need
+  `{name: sessions-manage, resource: "kagent:sessions", accessLevel: manage}`.
+  A measurement does not.
+- While any `EnterpriseKagentRBACPolicy` exists, policies govern every caller,
+  admins included. On a cluster with no policy yet, this one closes access for
+  everyone it does not name, so add grants for your other users first.
+- Without the inventory grants the board's banner says
+  `SCOPE IS NOT ALLOWED TO READ THE INVENTORY` with the controller's message
+  (for example `Worker inventory access denied`).
+
+### kubectl permissions (OpenShift too)
+
+Scope also uses kubectl, through `KUBE_CONTEXT`. These are standard Kubernetes
+RBAC objects, so the same YAML applies on OpenShift (`oc apply -f`). Bind them
+to the user or ServiceAccount whose context Scope runs with. This example
+binds a ServiceAccount:
+
+```bash
+kubectl apply -f - <<'EOF'
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: scope-reader
+  namespace: kagent
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: substrate-scope-reader
+rules:
+- apiGroups: [api.kagent.dev]
+  resources: [agents, harnesses]
+  verbs: [get, list]
+- apiGroups: [ate.dev]
+  resources: [workerpools]
+  verbs: [get, list]
+# optional: kubelet CPU / memory of the worker pods (the "actual use" columns)
+- apiGroups: [""]
+  resources: [nodes, nodes/proxy]
+  verbs: [get, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: substrate-scope-reader
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: substrate-scope-reader}
+subjects:
+- {kind: ServiceAccount, name: scope-reader, namespace: kagent}
+---
+# kagent namespace: the controller ConfigMap and the port-forward to the controller (and UI)
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: substrate-scope-reader
+  namespace: kagent
+rules:
+- apiGroups: [""]
+  resources: [configmaps, services, pods]
+  verbs: [get, list]
+- apiGroups: [""]
+  resources: [pods/portforward]
+  verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: substrate-scope-reader
+  namespace: kagent
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: substrate-scope-reader}
+subjects:
+- {kind: ServiceAccount, name: scope-reader, namespace: kagent}
+---
+# Substrate control plane: its pods (counted in a window), router config, and router / scheduler metrics
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: substrate-scope-reader
+  namespace: ate-system
+rules:
+- apiGroups: [""]
+  resources: [pods, configmaps]
+  verbs: [get, list]
+- apiGroups: [""]
+  resources: [pods/proxy]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: substrate-scope-reader
+  namespace: ate-system
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: substrate-scope-reader}
+subjects:
+- {kind: ServiceAccount, name: scope-reader, namespace: kagent}
+EOF
+```
+
+- `pods/portforward` is how Scope reaches the controller (`svc/kagent-controller`)
+  and the kagent UI. If you run Scope with `KAGENT_API=<url>` pointing at a
+  route or ingress to the controller instead, it skips its port-forward.
+- `nodes/proxy` is optional and often restricted on OpenShift. Without it the
+  usage columns are empty and the comparison is unchanged.
+- Nothing here writes. The board's +/-, AUTOSCALE and RESET POOL also need
+  write access to `workerpools/scale` and to the worker Deployments in the
+  pool namespace; a measurement does not.
+- `UNIT_FROM_DEPLOYMENT=<ns>/<name>` also needs `get` on that Deployment.
+- The namespaces are the defaults. For a controller in another namespace,
+  change the `kagent` Role and set `KAGENT_NAMESPACE`. `SUBSTRATE_NAMESPACE`
+  moves the control-plane count in a window; the router config and metrics
+  are always read from `ate-system`.
+
+### Running a window with a signed-in Scope
+
+Run from this directory. These are the commands from the test below; replace
+the issuer and client IDs with your own.
+
+Sign in once with the device grant. Scope prints a URL and a code; open the
+URL in any browser, sign in, and approve. `--login` exits when the IdP has
+issued the tokens and saves the refresh token:
+
+```bash
+export KAGENT_OIDC_ISSUER=http://idp.localhost:8180/realms/scope-test
+export KAGENT_OIDC_CLIENT_ID=kagent-cli
+node server.mjs --login
+```
+
+```text
+[scope] kagent API auth: device (http://idp.localhost:8180/realms/scope-test client kagent-cli)
+[scope] sign in to kagent: open http://idp.localhost:8180/realms/scope-test/device?user_code=RUBT-ONHX (code RUBT-ONHX, expires in 10m)
+[scope] signed in to kagent as scope groups [scope-readers]
+[scope] token OK: user scope sub aa09f9df-…, groups [scope-readers], aud [kagent-enterprise-api], expires …; refresh token saved to …/oidc-….json
+```
+
+Then record. Scope renews the access token from the saved refresh token with
+no browser step:
+
+```bash
+KUBE_CONTEXT=kind-scope-oidc node server.mjs --live --record 10m --interval 15s --out ./oidc-window --label "OIDC device sign-in, 4 agents"
+```
+
+Without a saved refresh token, `--live` and `--record` start the same device
+sign-in themselves: the URL and code are in the log and in the board's
+banner (`SIGN IN TO KAGENT`), and a `--record` window waits for the sign-in
+before its first sample.
+
+With a service client instead:
+
+```bash
+KUBE_CONTEXT=kind-scope-oidc KAGENT_OIDC_ISSUER=http://idp.localhost:8180/realms/scope-test KAGENT_OIDC_CLIENT_ID=scope-reader KAGENT_OIDC_CLIENT_SECRET_FILE=./scope-reader.secret node server.mjs --live --record 2m --interval 15s --out ./cc-window
+```
+
+With a token that something else keeps fresh:
+
+```bash
+KUBE_CONTEXT=kind-scope-oidc KAGENT_TOKEN_FILE=./token.txt node server.mjs --live
+```
+
+### Tested
+
+Tested on a kind cluster running kagent Enterprise 2026.11.1 and Substrate
+1.0.0-ff3be686, with four agents on one WorkerPool and an OIDC IdP inside
+the cluster. The controller's `enterprise.oidc.issuer` pointed at that IdP. A
+CoreDNS rewrite plus a `kubectl port-forward` gave the controller and the Mac
+running Scope the same issuer URL, `http://idp.localhost:8180/realms/scope-test`.
+The IdP added `Groups` and `aud: kagent-enterprise-api` to access tokens
+through a client scope with a group-membership mapper and an audience mapper.
+It had three clients: the controller's confidential client, a public client
+with the device grant (`kagent-cli`, also set as `enterprise.oidc.cli.clientId`),
+and a confidential `scope-reader` client whose service account is in
+`scope-readers`. The policy above was the only `EnterpriseKagentRBACPolicy`,
+plus `sessions-manage` for the chat tests.
+
+What worked:
+
+- `--login` with the device grant. The access token carried
+  `Groups [scope-readers]` and `aud [kagent-enterprise-api]`, and the refresh
+  token was saved with mode 0600. Until the test user was allowed offline
+  access, the IdP answered `Offline tokens not allowed`, and Scope's error
+  names both fixes.
+- A 10-minute `--record` at 15 s that started from the saved refresh token.
+  Six chats ran during the window. The IdP issued 5-minute access tokens, and
+  Scope renewed them twice with no browser step. The export had 41 rows, peak
+  1 active agent, and the `kagent API read as device, scope [scope-readers]`
+  line.
+- A 7-minute `--record` with no saved token. The banner showed
+  `SIGN IN TO KAGENT` with the URL and code, and the window began its first
+  sample after the browser sign-in (29 rows).
+- A 2-minute `--record` with client credentials and a kubeconfig for the
+  `scope-reader` ServiceAccount above (9 rows, control plane included). With
+  that kubeconfig, reading secrets, listing kube-system pods and scaling a
+  WorkerPool were all denied.
+- A token file. A token without the group showed
+  `SCOPE IS NOT ALLOWED TO READ THE INVENTORY` (`Worker inventory access denied`),
+  a string that is not a JWT showed the Unauthenticated banner, and writing a
+  good token into the file brought the board back without a restart.
+- Chats from the board (`/chat`: A2A `SendMessage` and `SessionService/CreateSession`).
+- A policy that names the service client by `attribute: user` reached `Accepted`.
+- Scope's gRPC-Web calls (SystemService version, Substrate inventory and
+  `GetCurrentUser`, SessionService) and A2A needed no schema changes for
+  2026.11.1. Only the bearer token was new.
+
+Not tested: OpenShift itself (the RBAC above is plain Kubernetes RBAC), a
+production IdP or one behind a private CA, opaque access tokens that the
+controller checks by introspection, a controller reached through
+`KAGENT_API` instead of a port-forward, and refresh across more than about
+20 minutes. How long a device sign-in lasts depends on the IdP's offline
+session lifetime.
 
 ## Worker sizing
 
@@ -334,9 +677,9 @@ grep -v '^#' window.csv > window-table.csv
 Scope needs read access to Agents, Harnesses and WorkerPools, the pods in
 `ate-system`, the `kagent-controller` ConfigMap, and a port-forward to
 `svc/kagent-controller`. Kubelet usage also needs `get` on `nodes/proxy`;
-without it the usage columns are empty and the comparison is unaffected. For
-kagent 2026.x, `KAGENT_AUTOAUTH_URL` turns on the bearer token Scope sends to
-the controller (see `lib/kagent.mjs`).
+without it the usage columns are empty and the comparison is unaffected. A
+kagent Enterprise controller with an OIDC issuer also needs a token and an RBAC
+policy: see [Signing in to kagent Enterprise](#signing-in-to-kagent-enterprise).
 
 [docs/sample-window.csv](docs/sample-window.csv) and
 [docs/sample-window.json](docs/sample-window.json) are a 10-minute window
@@ -453,6 +796,11 @@ Helm upgrade that manages the pool needs `--force-conflicts`.
 | `SCOPE_AGENT_RESOURCES_PATHS` | `spec.declarative.deployment.resources,spec.byo.deployment.resources` | where an Agent spec carries its resources |
 | `SUBSTRATE_NAMESPACE` | `ate-system` | the Substrate control plane counted in a window |
 | `SCOPE_WINDOW_MAX_SAMPLES` | `200000` | a window stops when it has this many samples (about 69 days at 30s) |
+| `KAGENT_NAMESPACE` | `kagent` | where the controller, its ConfigMap and the UI run |
+| `KAGENT_USER` | `admin@kagent.dev` | `X-User-Id` Scope sends when it has no token (OSS kagent) |
+| `KAGENT_TOKEN_FILE` / `KAGENT_TOKEN` | unset | an access token for kagent Enterprise, from a file (re-read when it changes) or inline |
+| `KAGENT_OIDC_ISSUER` / `KAGENT_OIDC_CLIENT_ID` | unset | OIDC sign-in: device authorization with a public client, or client credentials with `KAGENT_OIDC_CLIENT_SECRET` / `KAGENT_OIDC_CLIENT_SECRET_FILE`; more settings under [Token sources](#token-sources) |
+| `KAGENT_AUTOAUTH_URL` | unset | token from an Enterprise install's bundled development IdP (no issuer) |
 
 ## Endpoints
 
