@@ -439,6 +439,7 @@ Helm upgrade that manages the pool needs `--force-conflicts`.
 | `UNIT_FROM_AGENTS` | unset | `1` = Agents whose spec sets resources are priced at their own values |
 | `SCOPE_AGENT_RESOURCES_PATHS` | `spec.declarative.deployment.resources,spec.byo.deployment.resources` | where an Agent spec carries its resources |
 | `SUBSTRATE_NAMESPACE` | `ate-system` | the Substrate control plane counted in a window |
+| `SCOPE_WINDOW_MAX_SAMPLES` | `200000` | a window stops when it has this many samples (about 69 days at 30s) |
 
 ## Endpoints
 

@@ -44,6 +44,7 @@ if (RECORD !== undefined && !LIVE) { console.error('[scope] --record needs --liv
 if (RECORD !== undefined && RECORD !== 'until-stopped' && !parseDuration(RECORD)) {
   console.error(`[scope] --record ${RECORD}: not a duration (try 90s, 15m, 8h, 1h30m, 2d, or until-stopped)`); process.exit(2); }
 if (RECORD !== undefined && !parseDuration(RECORD_INTERVAL)) { console.error(`[scope] --interval ${RECORD_INTERVAL}: not a duration`); process.exit(2); }
+if (RECORD !== undefined && parseDuration(RECORD_INTERVAL) > 2 ** 31 - 1) { console.error(`[scope] --interval ${RECORD_INTERVAL}: must be under 24 days`); process.exit(2); }
 const PORT = Number(process.env.PORT || 8123);
 // Loopback only by default: the board's POST endpoints fire billable chats and
 // scale pools, so they must not be reachable from venue Wi-Fi. HOST=0.0.0.0
@@ -249,6 +250,7 @@ const server = createServer(async (req, res) => {
   // ── measurement window: Substrate vs always-on over a period ──────────────
   if (path === '/window' && req.method === 'POST') {
     let b; try { b = JSON.parse(await readBody(req) || '{}'); } catch { return json(res, { ok: false, error: 'bad JSON' }, 400); }
+    if (!b || typeof b !== 'object' || Array.isArray(b)) return json(res, { ok: false, error: 'body must be a JSON object' }, 400);
     if (b.action === 'stop') { const r = stopWindow('stopped'); return json(res, r.error ? { ok: false, ...r } : r, r.error ? 409 : 200); }
     if (b.action !== 'start') return json(res, { ok: false, error: 'action must be start or stop' }, 400);
     const intervalMs = parseDuration(b.interval ?? '30s');
@@ -272,6 +274,7 @@ const server = createServer(async (req, res) => {
   if (path === '/assumptions') {
     if (req.method === 'POST') {
       let b; try { b = JSON.parse(await readBody(req) || '{}'); } catch { return json(res, { ok: false, error: 'bad JSON' }, 400); }
+      if (!b || typeof b !== 'object' || Array.isArray(b)) return json(res, { ok: false, error: 'body must be a JSON object' }, 400);
       const r = b.reset ? makeUnit({}, DEFAULT_UNIT)
               : b.fromDeployment ? await unitFromDeployment(b.fromDeployment)
               : makeUnit(b, unit);
@@ -922,13 +925,14 @@ async function sampleMetrics() {
 // or --record (headless). One window at a time; the last one stays
 // downloadable until the next starts.
 const POLL_MS = 800;
-const WIN_MIN_INTERVAL = 3000, WIN_MAX_SAMPLES = 200_000;
+const WIN_MIN_INTERVAL = 3000, WIN_MAX_SAMPLES = Number(process.env.SCOPE_WINDOW_MAX_SAMPLES) || 200_000;
+const TIMER_MAX = 2 ** 31 - 1;   // Node runs a longer setTimeout/setInterval after 1 ms
 let win = null, winTimer = null, winEndTimer = null, winTickAt = 0;
 function windowTick(snap) {
   if (!win || win.stoppedAt) return;
   const now = Date.now();
-  // a stalled poll (controller down) is not counted as time with or without
-  // work: the gap shows as integratedSec < durationS in the summary
+  // a stalled poll (controller down) adds at most 5 s of the last state seen;
+  // the rest of the gap shows as integratedSec < durationS in the summary
   const dt = winTickAt ? Math.min(now - winTickAt, 5000) / 1000 : 0;
   winTickAt = now;
   if (!dt) return;
@@ -954,7 +958,7 @@ function windowSample() {
     controlPlaneNs: CP_NS, controlPlanePods: controlPlane?.pods ?? null, specPaths: SPEC_PATHS, specAgents: m.specAgents,
     agents: m.agents, pollMs: POLL_MS, booking: `${booking.cpu}m / ${Math.round(booking.mem / 2 ** 20)}Mi (${booking.source})`,
     usageOk: usage.ok, scopeInstance: INSTANCE };
-  if (win.samples.length >= WIN_MAX_SAMPLES) return stopWindow(`sample cap (${WIN_MAX_SAMPLES}) reached`);
+  if (win.samples.length >= WIN_MAX_SAMPLES) return stopWindow(`sample cap (${WIN_MAX_SAMPLES}) reached`, { sample: false });
   if (win.out) writeWindowFiles();
   send({ type: 'window', ...windowStatus() });
 }
@@ -973,6 +977,7 @@ function startWindow({ intervalMs, durationMs = null, label = '', out = null }) 
   if (win && !win.stoppedAt) return { error: `a window is already running (started ${new Date(win.startedAt).toISOString()}); stop it first` };
   if (!LIVE || mode !== 'kagent1') return { error: `a window needs --live against a kagent 1.0 controller (mode: ${mode})` };
   if (!(intervalMs >= WIN_MIN_INTERVAL)) return { error: `interval must be at least ${WIN_MIN_INTERVAL / 1000}s` };
+  if (intervalMs > TIMER_MAX) return { error: 'interval must be under 24 days' };
   if (durationMs != null && durationMs < intervalMs) return { error: 'duration must be at least one interval' };
   win = { label: String(label).replace(/\s+/g, ' ').trim().slice(0, 120), startedAt: Date.now(), intervalMs, durationMs, samples: [], missed: 0,
           acc: { busy: 0, actor: 0 }, perAgentSec: {}, integratedSec: 0, out, basis: {} };
@@ -981,14 +986,27 @@ function startWindow({ intervalMs, durationMs = null, label = '', out = null }) 
     + `${out ? ` → ${out}.csv / ${out}.json` : ''}`);
   windowSample();
   winTimer = setInterval(windowSample, intervalMs);
-  if (durationMs) winEndTimer = setTimeout(() => stopWindow('duration reached'), durationMs);
+  // windows longer than ~24.8 days re-arm the end timer instead of overflowing it
+  const endAt = durationMs ? win.startedAt + durationMs : null;
+  const armEnd = () => { const left = endAt - Date.now();
+    winEndTimer = left > TIMER_MAX ? setTimeout(armEnd, TIMER_MAX) : setTimeout(() => stopWindow('duration reached'), Math.max(0, left)); };
+  if (endAt) armEnd();
   return { ok: true, ...windowStatus() };
 }
-function stopWindow(reason = 'stopped') {
+function stopWindow(reason = 'stopped', { sample = true } = {}) {
   if (!win || win.stoppedAt) return { error: 'no window is running' };
-  windowSample();                // the tail since the last sample counts too
-  win.stoppedAt = Date.now(); win.stopReason = reason;
   clearInterval(winTimer); clearTimeout(winEndTimer);
+  // the tail since the last sample counts too: a new sample, unless one was
+  // taken in the last second (the interval and the end timer fired together)
+  // or the inventory is stale; then the tail's work goes to the last sample
+  const last = win.samples[win.samples.length - 1];
+  const before = win.samples.length;
+  if (sample && !(last && Date.now() - last.t < 1000)) windowSample();
+  if (win.samples.length === before && last) {
+    last.busyAgentSec += win.acc.busy; last.actorSec += win.acc.actor;
+    win.acc.busy = 0; win.acc.actor = 0;
+  }
+  win.stoppedAt = Date.now(); win.stopReason = reason;
   if (win.out) writeWindowFiles();
   const st = windowStatus();
   console.log(`[scope] window ended (${reason}):\n  ${st.lines.join('\n  ')}`);
