@@ -25,11 +25,16 @@ import { execFile, spawn } from 'node:child_process';
 import { join, dirname, extname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { authFromEnv } from './lib/auth.mjs';
 import { kagent, STATE, ON_WORKER, deSuffix, ownMessage, sourceOf, replyOf, cpuMillis, bytesOf } from './lib/kagent.mjs';
 import { DEFAULT_UNIT, makeUnit, parseDuration, fmtDuration, summarize, summaryLines, assumptionLines, rows, toCSV, toJSON, alwaysOn } from './lib/window.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), 'public');
 const LIVE = process.argv.includes('--live');
+// Sign in to the kagent API and exit (see "Signing in to kagent Enterprise" in
+// README.md). Device sign-in stores its refresh token, so a later --live or
+// --record run renews without a browser.
+const LOGIN = process.argv.includes('--login');
 // Headless measurement window (see "Measuring over a period" in README.md):
 //   node server.mjs --live --record 8h --interval 30s --out ./scope-window
 // starts a window at boot, rewrites <out>.csv / <out>.json after every
@@ -88,7 +93,25 @@ const BOOT = { id: Math.random().toString(36).slice(2, 8), at: Date.now() };
 function saveState() {
   try { writeFileSync(STATE_FILE, JSON.stringify({ instance: INSTANCE, demoRun, autoscale, chatsSent, at: Date.now() })); } catch {}
 }
-const kg = kagent({ apiBase: () => kagentApi, user: KAGENT_USER });
+let auth;
+try { auth = authFromEnv(process.env); }
+catch (e) { console.error(`\x1b[31m[scope] ${e.message}\x1b[0m`); process.exit(2); }
+if (auth.kind !== 'none') console.log(`[scope] kagent API auth: ${auth.kind} (${auth.status().source})`);
+if (LOGIN) {
+  if (auth.kind === 'none') { console.error('[scope] --login: no token source configured (see README: Signing in to kagent Enterprise)'); process.exit(2); }
+  try {
+    const st = await auth.login();
+    if (st.state !== 'ok') throw new Error(st.error || `state ${st.state}`);
+    const t = st.token ?? {};
+    console.log(`[scope] token OK: ${t.opaque ? 'opaque (the controller will introspect it)' : `user ${t.user} sub ${t.sub}`}`
+      + `${t.groups ? `, groups [${t.groups.join(', ')}]` : ''}${t.aud?.length ? `, aud [${t.aud.join(', ')}]` : ''}`
+      + `${st.expiresAt ? `, expires ${new Date(st.expiresAt).toISOString()}` : ''}`
+      + `${st.refresh ? `; refresh token saved to ${st.cacheFile ?? '(memory only: KAGENT_OIDC_TOKEN_CACHE=off)'}` : ''}`);
+    for (const w of t.warnings ?? []) console.warn(`\x1b[33m[scope] token: ${w}\x1b[0m`);
+    process.exit(0);
+  } catch (e) { console.error(`\x1b[31m[scope] --login failed: ${e.message}\x1b[0m`); process.exit(1); }
+}
+const kg = kagent({ apiBase: () => kagentApi, user: KAGENT_USER, auth });
 
 const clients = new Set();
 const send = ev => {
@@ -244,7 +267,7 @@ const server = createServer(async (req, res) => {
       return json(res, { ok: true, items, creator: creators.get(ctx) ?? null });
     } catch (e) { return json(res, { ok: false, items: [], error: String(e.message).slice(0, 160) }); }
   }
-  if (path === '/status') return json(res, { mode, version: versions, health, snapshot: state.lastSnap ?? null,
+  if (path === '/status') return json(res, { mode, version: versions, health, auth: auth.status(), snapshot: state.lastSnap ?? null,
                                              router: routerStats, queue: lastQueue, autoscale, demoRun, chats: chatsSent,
                                              window: win ? windowStatus().window : null });
   // ── measurement window: Substrate vs always-on over a period ──────────────
@@ -492,15 +515,62 @@ for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => {
   process.exit(0);
 });
 
+// Who the controller says Scope is, logged once per identity, and the auth
+// line under the board title.
+let whoSeen = '';
+async function whoAmI() {
+  try {
+    const r = await kg.currentUser();
+    const c = r.claims ?? {};
+    const st = auth.status(), t = st.token ?? {};
+    const groups = [].concat(c.Groups ?? c.groups ?? t.groups ?? []);
+    const who = `${c.preferred_username || t.user || c.sub || '?'}${groups.length ? ` [${groups.join(', ')}]` : ''}`;
+    if (who !== whoSeen) {
+      console.log(`[scope] the controller sees Scope as ${who} (${auth.kind}; sub ${c.sub ?? t.sub ?? '?'})`);
+      whoSeen = who; versions.auth = `${auth.kind}: ${who}`; send({ type: 'versions', ...versions });
+    }
+  } catch (e) { console.warn(`[scope] GetCurrentUser: ${String(e.message).slice(0, 160)}`); }
+}
+// The controller answered Unauthenticated: say why on the banner (a sign-in
+// still pending, or a token it will not take). False for any other error.
+function tokenRefused(e) {
+  if (!auth.bearer || !(e?.code === 16 || e?.code === -401)) return false;
+  const st = auth.status();
+  if (st.state === 'sign-in') { authWas = ''; authHealth(); return true; }
+  if (st.state === 'starting' && !st.error) { setHealth('info', `signing in to kagent (${auth.kind})…`); return true; }
+  if (e.noToken) { setHealth('error', `Scope has no kagent API token: ${st.error || st.state}`, undefined, 'SCOPE CANNOT SIGN IN TO KAGENT'); return true; }
+  setHealth('error', `the kagent API refused Scope's token (Unauthenticated, ${auth.kind}${st.token?.opaque ? ', not a JWT' : ''}): ${st.error || 'check the issuer, the aud claim and the token expiry'}`,
+    (st.token?.warnings ?? []).join('; ') || undefined, 'SCOPE CANNOT SIGN IN TO KAGENT');
+  return true;
+}
+// Device sign-in pending or a token source in trouble: keep it on the banner.
+let authWas = '';
+function authHealth() {
+  const st = auth.status();
+  const key = `${st.state}|${st.device?.user_code ?? ''}|${st.error}`;
+  if (key === authWas) return;
+  authWas = key;
+  if (st.state === 'sign-in' && st.device) {
+    const url = st.device.verification_uri_complete || st.device.verification_uri;
+    setHealth('warn', `open ${url}${st.device.verification_uri_complete ? '' : ` and enter ${st.device.user_code}`} (code ${st.device.user_code})`,
+      `expires ${new Date(st.device.expires_at).toLocaleTimeString()}`, 'SIGN IN TO KAGENT');
+  } else if (st.state === 'error' && st.error) setHealth('error', `kagent API token: ${st.error}`, undefined, 'SCOPE CANNOT SIGN IN TO KAGENT');
+  else if (st.state === 'ok' && /SIGN IN/.test(health.title ?? '')) setHealth('info', `signed in to kagent (${auth.kind})`);
+}
+
 async function detect() {
   try {
     const v = await kg.version();
     if (!v?.kagent_version) throw new Error('GetVersion returned no kagent_version');
     versions.kagent = v.kagent_version;
-    if (mode !== 'kagent1') console.log(`controller: kagent ${v.kagent_version} (${v.git_commit}) — gRPC-Web SystemService`);
+    if (mode !== 'kagent1') console.log(`controller: kagent ${v.kagent_version}${v.git_commit ? ` (${v.git_commit})` : ''} — gRPC-Web SystemService`);
     mode = 'kagent1';
+    if (auth.bearer) await whoAmI();
     return true;
   } catch (e) {
+    // A bearer the controller refuses, or a source still waiting for sign-in:
+    // say that, not "cannot read the inventory".
+    if (tokenRefused(e)) { mode = 'none'; return false; }
     let restInfo = '';
     try {
       const r = await fetch(`${kagentApi}/api/substrate/status`, { signal: AbortSignal.timeout(4000) });
@@ -629,6 +699,15 @@ async function poll() {
         snap = mapSnapshot(inv);
         invFailures = 0;
       } catch (e) {
+        if (tokenRefused(e)) return;
+        // PermissionDenied (7) is an RBAC answer, not an outage: re-detecting
+        // would only repeat it. Name the grant instead.
+        if (e.code === 7) {
+          setHealth('error', `the kagent API denied Scope's caller${whoSeen ? ` (${whoSeen})` : ''}: ${String(e.message).slice(0, 160)}`,
+            'it needs view grants on kagent:system-summary, substrate-actors, substrate-actor-templates, substrate-workers and worker-pools (README: The RBAC policy Scope needs)',
+            'SCOPE IS NOT ALLOWED TO READ THE INVENTORY');
+          return;
+        }
         if (++invFailures >= 3) { mode = 'none'; await detect(); }
         if (invFailures >= 3 && mode === 'kagent1')
           setHealth('error', `Substrate inventory call failing: ${String(e.message).slice(0, 200)}`);
@@ -957,7 +1036,7 @@ function windowSample() {
     pools: m.pools, excluded: m.excluded, fallback: m.fallback, limitsMissing: m.limitsMissing,
     controlPlaneNs: CP_NS, controlPlanePods: controlPlane?.pods ?? null, specPaths: SPEC_PATHS, specAgents: m.specAgents,
     agents: m.agents, pollMs: POLL_MS, booking: `${booking.cpu}m / ${Math.round(booking.mem / 2 ** 20)}Mi (${booking.source})`,
-    usageOk: usage.ok, scopeInstance: INSTANCE };
+    usageOk: usage.ok, scopeInstance: INSTANCE, caller: auth.bearer ? `${auth.kind}, ${whoSeen || 'identity not read yet'}` : null };
   if (win.samples.length >= WIN_MAX_SAMPLES) return stopWindow(`sample cap (${WIN_MAX_SAMPLES}) reached`, { sample: false });
   if (win.out) writeWindowFiles();
   send({ type: 'window', ...windowStatus() });
@@ -1392,6 +1471,14 @@ server.listen(PORT, HOST, async () => {
   await detect();
   send({ type: 'mode', live: LIVE, source: mode });
   send({ type: 'versions', ...versions });
+  let subSeen = null;
+  if (auth.bearer) every(2000, async () => {
+    authHealth();
+    const st = auth.status();
+    if (mode === 'none' && st.state === 'ok') await detect();   // signed in since: pick the board up
+    const sub = st.token?.sub ?? 'opaque';
+    if (mode === 'kagent1' && st.state === 'ok' && sub !== subSeen) { subSeen = sub; await whoAmI(); }
+  });
   every(800, poll);              // fast enough to catch short LLM turns on a worker
   every(10_000, refreshKube);
   every(60_000, refreshBooking);
@@ -1405,8 +1492,10 @@ server.listen(PORT, HOST, async () => {
     // headless window: wait until the first inventory and kubelet reading are
     // in (the first sample must not be an empty board), then start
     const out = RECORD_OUT || join(process.cwd(), `scope-window-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`);
-    const t0 = Date.now();
+    let t0 = Date.now();
     const go = () => {
+      // a pending device sign-in holds the start (its code expires on its own)
+      if (['sign-in', 'starting'].includes(auth.status().state)) { t0 = Date.now(); return setTimeout(go, 1000); }
       if (!(state.lastSnap?.controller === 'kagent1' && usage.at) && Date.now() - t0 < 60_000) return setTimeout(go, 1000);
       const r = startWindow({ intervalMs: parseDuration(RECORD_INTERVAL), durationMs: RECORD === 'until-stopped' ? null : parseDuration(RECORD),
                               label: RECORD_LABEL, out });

@@ -2069,7 +2069,7 @@
         if (ev.level === 'error' || ev.level === 'warn') log('queue', `<b>${ev.level}</b> ${ev.msg.replace(/</g,'&lt;')}`);
         break; }
       case 'versions': {
-        const bits = [ev.kagent && `kagent ${ev.kagent}`, ev.substrate && `substrate ${ev.substrate}`];
+        const bits = [ev.kagent && `kagent ${ev.kagent}`, ev.substrate && `substrate ${ev.substrate}`, ev.auth && `auth ${ev.auth}`];
         const v = $('versions');
         v.textContent = bits.filter(Boolean).join(' · ');
         if (ev.ui){   // Scope's kagent UI port-forward — follows it if it moves
