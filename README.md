@@ -221,7 +221,9 @@ Helm values; the `kubectl patch` above is undone by a Helm upgrade.
 The Telemetry chart shows the last hour or so. A **measurement window**
 records the same comparison for as long as you choose and exports it as CSV
 and JSON. Run Scope next to your own kagent install, pointed at that cluster,
-and leave it running through a normal working day or week.
+and leave it running through a normal working day or week. You need node
+20.3 or later and kubectl with a context for that cluster; Scope has no npm
+dependencies and installs nothing in the cluster.
 
 Each sample records:
 
@@ -249,9 +251,10 @@ the summary and every assumption print under the chart. CSV and JSON download
 the export. The window lives in Scope's memory, so closing the browser does not
 stop it. Restarting Scope does.
 
-Over HTTP (here `SCOPE=http://127.0.0.1:8123`, or your `PORT`):
+Over HTTP (use your `PORT` if it is not 8123):
 
 ```bash
+SCOPE=http://127.0.0.1:8123
 curl -s -X POST $SCOPE/window -d '{"action":"start","interval":"30s","duration":"8h","label":"business day"}' | jq '.window'
 curl -s $SCOPE/window | jq -r '.lines[]'
 curl -s -X POST $SCOPE/window -d '{"action":"stop"}' | jq -r '.lines[]'
@@ -297,7 +300,11 @@ curl -s -o window-500m.csv "$SCOPE/window.csv?cpuRequestM=500&memRequestMi=1024&
 ### Reading the export
 
 `window.csv` has one row per sample. The lines starting with `#` at the top
-are every assumption and the summary (pandas: `read_csv(path, comment="#")`).
+are every assumption and the summary. For a tool that does not skip them:
+
+```bash
+grep -v '^#' window.csv > window-table.csv
+```
 
 | Column | Meaning |
 | --- | --- |
@@ -331,8 +338,14 @@ without it the usage columns are empty and the comparison is unaffected. For
 kagent 2026.x, `KAGENT_AUTOAUTH_URL` turns on the bearer token Scope sends to
 the controller (see `lib/kagent.mjs`).
 
-A sample export from the demo rig is in [docs/sample-window.csv](docs/sample-window.csv)
-and [docs/sample-window.json](docs/sample-window.json).
+[docs/sample-window.csv](docs/sample-window.csv) and
+[docs/sample-window.json](docs/sample-window.json) are a 10-minute window
+sampled every 15 s on a local kind cluster (kagent 1.0.0-rc3, Substrate 1.0.0,
+18 agents, 2 pools, 2026-12-10) at the default always-on unit. Other clients were
+sending chats at the same time, and the `kagent-default` pool went from 1 to 3
+worker pods during the window, so Substrate's CPU requests run from 500m to
+1000m against a flat 1800m always-on line. It shows the format only: 10
+minutes on a laptop says nothing about a real fleet.
 
 ## Load generation
 

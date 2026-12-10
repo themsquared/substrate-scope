@@ -1,0 +1,63 @@
+# Substrate Scope measurement window: Substrate reservation vs always-on pods
+# Window: "demo rig, 18 agents, a few real chats", sampled every 15s from 2026-12-10T16:16:14.817Z to 2026-12-10T16:26:14.820Z; cluster context kind-substrate-day-ga, kagent 1.0.0-rc3, Substrate 1.0.0.
+# Pools compared: kagent-default, kagent-oncall.
+# Substrate reservation = each compared WorkerPool's pod template requests (and limits) × its worker pods in the Substrate inventory at that moment.
+# Control plane = requests and limits of the Running pods in namespace ate-system (ate-api-server, atenet-router, atelet, ...), reported separately and in the "with control plane" ratio. kagent's own controller, UI and database run in both models and are not counted.
+# Always-on equivalent = one pod per Ready Agent in the compared pools, each reserving requests 100m CPU / 384Mi and limits 2000m / 1024Mi. Source: kagent v0.10.5 default always-on Agent Deployment (requests 100m / 384Mi, limits 2000m / 1Gi).
+# Per-agent values from Agent specs: OFF (every agent is priced at the unit).
+# Always-on columns are priced at export time from the recorded agent counts; re-pricing a finished window with another unit does not need a new recording.
+# Agents active = distinct agents with at least one actor on a worker. Active agent-hours integrate that at the board's poll rate (~800ms), not at the sample interval, so short turns count. Always-on agent-hours = Ready agents × window duration.
+# Each actor is booked on a worker at its runtime limits: 1000m / 1024Mi (kagent-controller runtimeDefaults (limits): cpu 1 / memory 1Gi). Slot occupancy = actors on workers ÷ actor slots in the compared pools.
+# Averages, p95 (nearest rank) and peaks are over the samples. Core-hours and GiB-hours = average × duration. Ratios = always-on ÷ Substrate.
+# Actual use = kubelet stats/summary working set and CPU of the worker pods, read through the API server node proxy; context only, not part of the ratio.
+# Summary over 10m (41 samples at 15s):
+# CPU requests: Substrate avg 853.7m / p95 1000m / peak 1000m; always-on avg 1800m / p95 1800m / peak 1800m; ratio avg 2.11x, p95 1.8x, peak 1.8x; with control plane (avg 510m) ratio avg 1.32x.
+# Memory requests: Substrate avg 1748.3Mi / p95 2048Mi / peak 2048Mi; always-on avg 6912Mi / p95 6912Mi / peak 6912Mi; ratio avg 3.95x, p95 3.38x, peak 3.38x; with control plane (avg 1472Mi) ratio avg 2.15x.
+# CPU limits: Substrate avg 6829.3m / p95 8000m / peak 8000m; always-on avg 36000m / p95 36000m / peak 36000m; ratio avg 5.27x, p95 4.5x, peak 4.5x; with control plane (avg 12500m) ratio avg 1.86x.
+# Memory limits: Substrate avg 7867.3Mi / p95 9216Mi / peak 9216Mi; always-on avg 18432Mi / p95 18432Mi / peak 18432Mi; ratio avg 2.34x, p95 2x, peak 2x; with control plane (avg 6912Mi) ratio avg 1.25x.
+# Reserved over the window (requests): Substrate 0.142 core-h (0.227 core-h with control plane) vs always-on 0.3 core-h; Substrate 0.285 GiB-h (0.524 GiB-h with control plane) vs always-on 1.125 GiB-h.
+# Work: 0.126 active agent-hours (0.126 actor-hours) vs 3 always-on agent-hours (4.21% of always-on time had work).
+# Agents: 18 Ready on average, 0.7 active on average (peak 5); slot occupancy avg 8.8%, peak 62.5%.
+# Lines starting with # are notes; the table starts at the header row below. To drop the notes: grep -v '^#' window.csv
+time_utc,elapsed_s,worker_pods,actor_slots,actors_on_workers,slot_occupancy_pct,agents_ready,agents_active,busy_agent_s,actor_s,substrate_cpu_request_m,substrate_mem_request_mi,substrate_cpu_limit_m,substrate_mem_limit_mi,control_plane_cpu_request_m,control_plane_mem_request_mi,control_plane_cpu_limit_m,control_plane_mem_limit_mi,always_on_cpu_request_m,always_on_mem_request_mi,always_on_cpu_limit_m,always_on_mem_limit_mi,used_cpu_m,used_mem_mi,queued,parked
+2026-12-10T16:16:14.817Z,0,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,3,38,0,0
+2026-12-10T16:16:29.820Z,15,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,3,38,0,0
+2026-12-10T16:16:44.824Z,30,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,8,36,0,0
+2026-12-10T16:16:59.824Z,45,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,7,36,0,0
+2026-12-10T16:17:14.824Z,60,2,4,0,0,18,0,4,4,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,1,36,0,0
+2026-12-10T16:17:29.823Z,75,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,71,174,0,0
+2026-12-10T16:17:44.825Z,90,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,1,174,0,0
+2026-12-10T16:17:59.825Z,105,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,2,174,0,0
+2026-12-10T16:18:14.825Z,120,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,2,174,0,0
+2026-12-10T16:18:29.825Z,135,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,1,174,0,0
+2026-12-10T16:18:44.825Z,150,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,1,174,0,0
+2026-12-10T16:18:59.825Z,165,2,4,0,0,18,0,0,0,500,1024,4000,4608,510,1472,12500,6912,1800,6912,36000,18432,1,174,0,0
+2026-12-10T16:19:14.826Z,180,4,8,0,0,18,0,0,0,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,2,173,0,0
+2026-12-10T16:19:29.827Z,195,4,8,1,12.5,18,1,0.7,0.7,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,14,210,0,0
+2026-12-10T16:19:44.827Z,210,4,8,0,0,18,0,12.9,12.9,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,314,222,0,0
+2026-12-10T16:19:59.828Z,225,4,8,0,0,18,0,17.5,17.5,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,440,226,0,0
+2026-12-10T16:20:14.829Z,240,4,8,0,0,18,0,9.5,9.5,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,279,329,0,0
+2026-12-10T16:20:29.829Z,255,4,8,1,12.5,18,1,12,12,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,355,282,0,0
+2026-12-10T16:20:44.829Z,270,4,8,0,0,18,0,22.4,22.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,269,341,0,0
+2026-12-10T16:20:59.829Z,285,4,8,0,0,18,0,6.4,6.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,321,232,0,0
+2026-12-10T16:21:14.829Z,300,4,8,2,25,18,2,23.2,23.2,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,352,360,0,0
+2026-12-10T16:21:29.830Z,315,4,8,3,37.5,18,3,20,20,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,390,326,0,0
+2026-12-10T16:21:44.830Z,330,4,8,1,12.5,18,1,14.4,14.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,503,380,0,0
+2026-12-10T16:21:59.830Z,345,4,8,1,12.5,18,1,20,20,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,145,285,0,1
+2026-12-10T16:22:14.832Z,360,4,8,2,25,18,2,16,16,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,297,233,0,1
+2026-12-10T16:22:29.832Z,375,4,8,0,0,18,0,24.8,24.8,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,456,421,0,0
+2026-12-10T16:22:44.833Z,390,4,8,0,0,18,0,8.8,8.8,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,159,283,0,0
+2026-12-10T16:22:59.834Z,405,4,8,0,0,18,0,9.6,9.6,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,130,237,0,0
+2026-12-10T16:23:14.834Z,420,4,8,0,0,18,0,8.8,8.8,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,180,237,0,0
+2026-12-10T16:23:29.835Z,435,4,8,1,12.5,18,1,14.4,14.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,123,237,0,0
+2026-12-10T16:23:44.837Z,450,4,8,2,25,18,2,20,20,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,185,292,0,1
+2026-12-10T16:23:59.837Z,465,4,8,0,0,18,0,4,4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,166,237,0,0
+2026-12-10T16:24:14.838Z,480,4,8,5,62.5,18,5,19.3,19.3,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,53,237,0,0
+2026-12-10T16:24:29.839Z,495,4,8,2,25,18,2,19.9,19.9,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,510,344,0,1
+2026-12-10T16:24:44.838Z,510,4,8,0,0,18,0,5.6,5.6,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,322,283,0,0
+2026-12-10T16:24:59.839Z,525,4,8,2,25,18,2,8,8,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,147,237,0,0
+2026-12-10T16:25:14.839Z,540,4,8,1,12.5,18,1,29.7,29.7,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,246,331,0,0
+2026-12-10T16:25:29.840Z,555,4,8,1,12.5,18,1,30.4,30.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,479,332,0,0
+2026-12-10T16:25:44.840Z,570,4,8,1,12.5,18,1,22.4,22.4,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,502,335,0,0
+2026-12-10T16:25:59.841Z,585,4,8,2,25,18,2,20,20,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,365,343,0,1
+2026-12-10T16:26:14.820Z,600,4,8,1,12.5,18,1,29.7,29.7,1000,2048,8000,9216,510,1472,12500,6912,1800,6912,36000,18432,398,288,0,0
