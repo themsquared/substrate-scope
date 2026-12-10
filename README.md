@@ -203,8 +203,8 @@ Helm values; the `kubectl patch` above is undone by a Helm upgrade.
   1.0 has no always-on agents to measure, so the unit is an explicit, labelled
   assumption: kagent v0.10.5's default Agent Deployment requests, **100m CPU /
   384Mi** (`go/core/internal/controller/translator/agent/deployments.go`;
-  limits there were 2000m / 1Gi). Override with `UNIT_CPU_M`, `UNIT_MEM_MI`,
-  `UNIT_SOURCE`.
+  limits there were 2000m / 1Gi). Set your own on the board or with the
+  variables in "The always-on assumption" below.
 - **Actual use** (shaded): kubelet working set / CPU of the worker pods.
 - **Like for like**: both lines cover the same pools. A pool without pod
   requests has nothing measured to compare, so it is left out of both lines
@@ -215,6 +215,124 @@ Helm values; the `kubectl patch` above is undone by a Helm upgrade.
   agents ÷ 2.5 (19 agents: 8 pods; the default pool's 14 agents alone: 6).
   A full SURGE with AUTOSCALE ON drives the default pool to 7 pods for about
   30 s. Show the Telemetry tab after the walk-down, and rehearse it.
+
+## Measuring over a period
+
+The Telemetry chart shows the last hour or so. A **measurement window**
+records the same comparison for as long as you choose and exports it as CSV
+and JSON. Run Scope next to your own kagent install, pointed at that cluster,
+and leave it running through a normal working day or week.
+
+Each sample records:
+
+- Substrate: CPU and memory requests and limits of the worker pods (the
+  WorkerPool's pod template × the worker pods in the Substrate inventory).
+- Control plane: requests and limits of the Running pods in `ate-system`
+  (`SUBSTRATE_NAMESPACE`). They are reported separately, and the summary also
+  gives a ratio with them added to Substrate. kagent's controller, UI and
+  database run in both models, so they are left out.
+- Always-on equivalent: one pod per Ready Agent, at the always-on unit
+  below.
+- Agents active (distinct agents with an actor on a worker), actors on
+  workers, actor slots and slot occupancy, and kubelet usage of the worker pods.
+
+Agent-hours of real work are integrated at the board's poll rate (about every
+800 ms), not at the sample interval, so a 5 s turn still counts when you sample
+every 5 minutes.
+
+### Start, stop and export
+
+From the board: under the Telemetry chart, set **every** (sample interval,
+minimum 3s) and **for** (empty means until you press STOP), then press
+START WINDOW. The **Win CPU** and **Win Mem** tabs draw it, and
+the summary and every assumption print under the chart. CSV and JSON download
+the export. The window lives in Scope's memory, so closing the browser does not
+stop it. Restarting Scope does.
+
+Over HTTP (here `SCOPE=http://127.0.0.1:8123`, or your `PORT`):
+
+```bash
+curl -s -X POST $SCOPE/window -d '{"action":"start","interval":"30s","duration":"8h","label":"business day"}' | jq '.window'
+curl -s $SCOPE/window | jq -r '.lines[]'
+curl -s -X POST $SCOPE/window -d '{"action":"stop"}' | jq -r '.lines[]'
+curl -s -o window.csv $SCOPE/window.csv
+curl -s -o window.json $SCOPE/window.json
+```
+
+Headless, without a browser (it writes `<out>.csv` and `<out>.json` after every
+sample, exits when the window ends, and Ctrl-C ends it early and still writes
+both files):
+
+```bash
+KUBE_CONTEXT=<your context> node server.mjs --live --record 8h --interval 30s --out ./window --label "business day"
+```
+
+`--record until-stopped` runs until Ctrl-C. Durations take `s`, `m`, `h`, `d`
+and combinations such as `1h30m`.
+
+### The always-on assumption
+
+kagent with Substrate has no always-on agents to measure, so the always-on
+side is a stated assumption. The default is kagent v0.10.5's default Agent
+Deployment: requests 100m CPU / 384Mi, limits 2000m / 1Gi. Use your own
+standard sizes in any of these ways:
+
+| How | |
+| --- | --- |
+| The board's **Always-on** row | requests and limits, APPLY; DEFAULT goes back to the v0.10.5 values |
+| `UNIT_CPU_M`, `UNIT_MEM_MI`, `UNIT_CPU_LIMIT_M`, `UNIT_MEM_LIMIT_MI`, `UNIT_SOURCE` | at start; `UNIT_SOURCE` is the sentence printed as the source |
+| `UNIT_FROM_DEPLOYMENT=<ns>/<name>`, or the board's "copy a Deployment" box | copies requests and limits from a Deployment you already run always-on (all containers of its pod template summed) |
+| `UNIT_FROM_AGENTS=1`, or "from Agent specs" | an Agent whose spec sets resources is priced at its own values; the rest at the unit. Paths read: `spec.declarative.deployment.resources`, `spec.byo.deployment.resources`; set `SCOPE_AGENT_RESOURCES_PATHS` for another schema |
+| `POST /assumptions` | `{"cpuRequestM":…,"memRequestMi":…,"cpuLimitM":…,"memLimitMi":…,"source":"…","fromAgentSpecs":true}`, `{"fromDeployment":"ns/name"}`, or `{"reset":true}` |
+
+The always-on columns are priced when you export, from the agent counts that
+were recorded. So you can re-price a finished window without recording it
+again: change the assumption, or add it to the export URL for that one
+download.
+
+```bash
+curl -s -o window-500m.csv "$SCOPE/window.csv?cpuRequestM=500&memRequestMi=1024&cpuLimitM=2000&memLimitMi=4096&source=our+standard+agent+pod"
+```
+
+### Reading the export
+
+`window.csv` has one row per sample. The lines starting with `#` at the top
+are every assumption and the summary (pandas: `read_csv(path, comment="#")`).
+
+| Column | Meaning |
+| --- | --- |
+| `substrate_*_request_*` / `_limit_*` | what the worker pods reserve |
+| `control_plane_*` | Substrate's own pods in `ate-system` |
+| `always_on_*` | one pod per Ready agent at the always-on unit |
+| `agents_ready`, `agents_active` | agents that exist, and agents with an actor on a worker |
+| `actors_on_workers`, `actor_slots`, `slot_occupancy_pct` | how full the pools were |
+| `busy_agent_s`, `actor_s` | agent-seconds and actor-seconds of work since the previous sample |
+| `used_cpu_m`, `used_mem_mi` | kubelet usage of the worker pods (empty if `nodes/proxy` is not readable) |
+| `queued`, `parked` | chats waiting for a slot |
+
+`window.json` has the same rows under `samples`, the assumption lines under
+`assumptions.lines`, and `summary`:
+
+- `cpuRequests`, `memRequests`, `cpuLimits`, `memLimits`: average, p95
+  (nearest rank) and peak for Substrate, always-on and the control plane;
+  `ratioAvg`, `ratioP95`, `ratioPeak` (always-on ÷ Substrate) and
+  `ratioAvgWithControlPlane`; core-hours or GiB-hours reserved over the window.
+- `work`: active agent-hours and actor-hours against always-on agent-hours
+  (Ready agents × duration), and the share of always-on time that had work.
+- `busiestAgents`: the agents with the most time on a worker.
+- `window.missedSamples`: samples skipped because the inventory was older
+  than 15 s (controller or ate-api down). `work.integratedSeconds` below
+  `window.durationS` means the same for the work count.
+
+Scope needs read access to Agents, Harnesses and WorkerPools, the pods in
+`ate-system`, the `kagent-controller` ConfigMap, and a port-forward to
+`svc/kagent-controller`. Kubelet usage also needs `get` on `nodes/proxy`;
+without it the usage columns are empty and the comparison is unaffected. For
+kagent 2026.x, `KAGENT_AUTOAUTH_URL` turns on the bearer token Scope sends to
+the controller (see `lib/kagent.mjs`).
+
+A sample export from the demo rig is in [docs/sample-window.csv](docs/sample-window.csv)
+and [docs/sample-window.json](docs/sample-window.json).
 
 ## Load generation
 
@@ -315,7 +433,12 @@ Helm upgrade that manages the pool needs `--force-conflicts`.
 | `SCOPE_AUTOSCALE_MIN` | `1` | autoscaler floor, in pods (a Substrate 1.0 worker sized at kagent's booking already holds 2 actors) |
 | `SCOPE_MAX_SLOTS` | `8` | bays drawn per worker pod |
 | `SCOPE_CHAT_BUDGET` | `0` (none) | cap on chats Scope itself sends |
-| `UNIT_CPU_M` / `UNIT_MEM_MI` / `UNIT_SOURCE` | `100` / `384` / kagent 0.10.5 | always-on baseline |
+| `UNIT_CPU_M` / `UNIT_MEM_MI` / `UNIT_SOURCE` | `100` / `384` / kagent 0.10.5 | always-on baseline, requests |
+| `UNIT_CPU_LIMIT_M` / `UNIT_MEM_LIMIT_MI` | `2000` / `1024` | always-on baseline, limits |
+| `UNIT_FROM_DEPLOYMENT` | unset | `<ns>/<name>`: copy the baseline from that Deployment's pod template |
+| `UNIT_FROM_AGENTS` | unset | `1` = Agents whose spec sets resources are priced at their own values |
+| `SCOPE_AGENT_RESOURCES_PATHS` | `spec.declarative.deployment.resources,spec.byo.deployment.resources` | where an Agent spec carries its resources |
+| `SUBSTRATE_NAMESPACE` | `ate-system` | the Substrate control plane counted in a window |
 
 ## Endpoints
 
@@ -326,7 +449,10 @@ Helm upgrade that manages the pool needs `--force-conflicts`.
 `GET /session-history?agent=&ctx=` (one session's turns), `POST /autoscale {on}`,
 `POST /demo {run}` (master kill switch; `GET /demo` also says whether a
 presenter chat is in flight), `POST /activity`, `POST /queue` (load-generator
-reporting, one entry per chat).
+reporting, one entry per chat), `GET /window`, `POST /window {action, interval,
+duration, label}`, `GET /window.csv`, `GET /window.json` (re-price with
+`?cpuRequestM=&memRequestMi=&cpuLimitM=&memLimitMi=&fromAgentSpecs=1`),
+`GET /assumptions`, `POST /assumptions`.
 
 ## Origin
 

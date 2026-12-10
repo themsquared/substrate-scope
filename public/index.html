@@ -415,8 +415,8 @@
           <button class="tab" data-g="active">Agents active</button>
           <button class="tab" data-g="capacity">Capacity</button>
           <button class="tab" data-g="fairness">Fairness</button>
-          <button class="tab" data-g="window" title="the measurement window: CPU requests, Substrate vs always-on">Window · CPU</button>
-          <button class="tab" data-g="windowmem" title="the measurement window: memory requests, Substrate vs always-on">Window · Mem</button>
+          <button class="tab" data-g="window" title="the measurement window: CPU requests, Substrate vs always-on">Win CPU</button>
+          <button class="tab" data-g="windowmem" title="the measurement window: memory requests, Substrate vs always-on">Win Mem</button>
         </span>
         <span class="gcap" id="g-cap"></span>
         <span class="hint" id="g-legend"></span></h2>
@@ -1776,8 +1776,7 @@
       const sm = winState?.summary, k = curTab === 'window' ? 'cpuRequests' : 'memRequests', u = curTab === 'window' ? 'm' : 'Mi';
       const q = sm?.[k];
       cap.innerHTML = !q ? 'no window yet: START WINDOW below'
-        : `avg <b>${q.substrate.avg ?? '–'}${u}</b> vs always-on <b>${q.alwaysOn.avg ?? '–'}${u}</b> (<b>${q.ratioAvg ?? '–'}×</b>)`
-          + ` · peak ${q.substrate.peak ?? '–'}${u} vs ${q.alwaysOn.peak ?? '–'}${u} · ${sm.window.duration}, ${sm.window.samples} samples`;
+        : `avg <b>${q.substrate.avg ?? '–'}${u}</b> vs always-on <b>${q.alwaysOn.avg ?? '–'}${u}</b> (<b>${q.ratioAvg ?? '–'}×</b>) over ${sm.window.duration}`;
       return;
     }
     if (!p || curTab === 'fairness'){ cap.textContent = ''; return; }

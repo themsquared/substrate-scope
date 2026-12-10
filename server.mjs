@@ -635,6 +635,7 @@ async function poll() {
     if (!snap) return;
     checkHealth(snap);
     state.lastSnap = { type: 'snapshot', ...snap };
+    state.lastSnapAt = Date.now();
     if (snap.controller === 'kagent1') windowTick(snap);
     send(state.lastSnap);
   } finally { polling = false; }
@@ -939,7 +940,9 @@ function windowTick(snap) {
 }
 function windowSample() {
   if (!win || win.stoppedAt) return;
-  const m = measure();
+  // an inventory older than 15 s (controller or ate-api down) is not a
+  // measurement of now: skip the sample and count it
+  const m = Date.now() - (state.lastSnapAt ?? 0) < 15_000 ? measure() : null;
   if (!m) { win.missed++; send({ type: 'window', ...windowStatus() }); return; }
   const fresh = usage.ok && Date.now() - usage.at < 30_000;
   win.samples.push({ t: m.t, pods: m.pods, slots: m.slots, actors: m.actors, agents: m.agents, activeAgents: m.activeAgents,
@@ -971,7 +974,7 @@ function startWindow({ intervalMs, durationMs = null, label = '', out = null }) 
   if (!LIVE || mode !== 'kagent1') return { error: `a window needs --live against a kagent 1.0 controller (mode: ${mode})` };
   if (!(intervalMs >= WIN_MIN_INTERVAL)) return { error: `interval must be at least ${WIN_MIN_INTERVAL / 1000}s` };
   if (durationMs != null && durationMs < intervalMs) return { error: 'duration must be at least one interval' };
-  win = { label: String(label).slice(0, 120), startedAt: Date.now(), intervalMs, durationMs, samples: [], missed: 0,
+  win = { label: String(label).replace(/\s+/g, ' ').trim().slice(0, 120), startedAt: Date.now(), intervalMs, durationMs, samples: [], missed: 0,
           acc: { busy: 0, actor: 0 }, perAgentSec: {}, integratedSec: 0, out, basis: {} };
   winTickAt = 0;
   console.log(`[scope] window started: every ${fmtDuration(intervalMs)}${durationMs ? ` for ${fmtDuration(durationMs)}` : ' until stopped'}`
