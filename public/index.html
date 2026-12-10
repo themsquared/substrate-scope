@@ -117,6 +117,24 @@
   .rstat .na{color:var(--faint)}
   .basis{font-family:var(--mono);font-size:10px;color:var(--faint);line-height:1.6;margin-top:6px}
   .basis b{color:var(--muted);font-weight:500}
+  /* measurement window + always-on assumption */
+  .wbar{font-family:var(--mono);font-size:10px;color:var(--faint);margin-top:8px;display:flex;flex-direction:column;gap:6px;
+        border-top:1px solid var(--line);padding-top:8px}
+  .wbar .wrow{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center}
+  .wbar .wk{color:var(--muted);letter-spacing:.08em;text-transform:uppercase;min-width:84px}
+  .wbar input{font-family:var(--mono);font-size:10px;color:var(--text);background:var(--panel-2);border:1px solid var(--line);
+              border-radius:5px;padding:2px 6px;width:56px}
+  .wbar input.wide{width:150px}
+  .wbar input[type=checkbox]{width:auto}
+  .wbar button,.wbar a.wdl{font-family:var(--mono);font-size:10px;letter-spacing:.06em;color:var(--muted);background:var(--panel-2);
+              border:1px solid var(--line);border-radius:6px;padding:2px 8px;cursor:pointer;text-decoration:none;text-transform:uppercase}
+  .wbar button:hover,.wbar a.wdl:hover{color:var(--text)}
+  .wbar button.rec{color:var(--warn);border-color:rgba(242,143,173,.55)}
+  .wbar a.wdl.off{pointer-events:none;opacity:.4}
+  .wbar .wst b{color:var(--hot);font-weight:500}
+  .wbar .wsum{line-height:1.6;color:var(--muted)}
+  .wbar .wsum b{color:var(--hot);font-weight:500}
+  .wbar .werr{color:var(--warn)}
 
   /* restore queue lane */
   .queue-zone h2 .dot{background:#FFB454;box-shadow:0 0 8px rgba(255,180,84,.7)}
@@ -397,11 +415,34 @@
           <button class="tab" data-g="active">Agents active</button>
           <button class="tab" data-g="capacity">Capacity</button>
           <button class="tab" data-g="fairness">Fairness</button>
+          <button class="tab" data-g="window" title="the measurement window: CPU requests, Substrate vs always-on">Window · CPU</button>
+          <button class="tab" data-g="windowmem" title="the measurement window: memory requests, Substrate vs always-on">Window · Mem</button>
         </span>
         <span class="gcap" id="g-cap"></span>
         <span class="hint" id="g-legend"></span></h2>
       <canvas id="chart" height="150"></canvas>
       <div class="basis" id="basis"></div>
+      <div class="wbar" id="wbar">
+        <div class="wrow"><span class="wk">Window</span>
+          <label>label <input class="wide" id="w-label" placeholder="e.g. tuesday business hours"></label>
+          <label>every <input id="w-interval" value="30s" title="sample interval: 30s, 1m, 5m (min 3s)"></label>
+          <label>for <input id="w-duration" placeholder="until stop" title="1h, 8h, 2d; empty = until you press STOP"></label>
+          <button id="w-go">START WINDOW</button>
+          <span class="wst" id="w-status">no window recorded</span>
+          <a class="wdl off" id="w-csv" href="/window.csv">CSV</a><a class="wdl off" id="w-json" href="/window.json">JSON</a></div>
+        <div class="wrow"><span class="wk">Always-on</span>
+          <span>one pod per agent, requests</span>
+          <label><input id="u-cpuRequestM" title="CPU request, millicores">m</label>
+          <label><input id="u-memRequestMi" title="memory request, MiB">Mi</label>
+          <span>limits</span>
+          <label><input id="u-cpuLimitM" title="CPU limit, millicores">m</label>
+          <label><input id="u-memLimitMi" title="memory limit, MiB">Mi</label>
+          <label title="an Agent whose spec sets resources is priced at its own values"><input type="checkbox" id="u-fromAgentSpecs"> from Agent specs</label>
+          <label>or copy a Deployment <input class="wide" id="u-deploy" placeholder="namespace/name"></label>
+          <button id="u-apply">APPLY</button><button id="u-reset" title="kagent v0.10.5 default Agent Deployment">DEFAULT</button>
+          <span class="werr" id="u-err"></span></div>
+        <div class="wsum" id="w-sum"></div>
+      </div>
     </section>
   </div>
 </div>
@@ -1712,6 +1753,12 @@
     active:   [['#FFB454','agents on workers right now'],
                ['#7BD88F','running average']],
     capacity: [['#FFB454','occupied actor slots, % of all pools']],
+    window:   [['#FFB454','Substrate: worker pod CPU requests'],
+               ['#7DD6E8','always-on: agents × CPU request (assumption ↓)'],
+               ['rgba(255,180,84,.4)','+ Substrate control plane']],
+    windowmem:[['#FFB454','Substrate: worker pod memory requests'],
+               ['#7DD6E8','always-on: agents × memory request (assumption ↓)'],
+               ['rgba(255,180,84,.4)','+ Substrate control plane']],
     fairness: [['#FFB454','time it GOT the pool'],
                ['#F28FAD','time it WAITED'],
                [null,'long amber alone = just busy · long amber while others wait = noisy neighbor']],
@@ -1725,6 +1772,14 @@
   // the chart's point, in one line of numbers: computed from the newest sample
   function renderCaption(){
     const p = points[points.length - 1], cap = $('g-cap');
+    if (curTab === 'window' || curTab === 'windowmem'){
+      const sm = winState?.summary, k = curTab === 'window' ? 'cpuRequests' : 'memRequests', u = curTab === 'window' ? 'm' : 'Mi';
+      const q = sm?.[k];
+      cap.innerHTML = !q ? 'no window yet: START WINDOW below'
+        : `avg <b>${q.substrate.avg ?? '–'}${u}</b> vs always-on <b>${q.alwaysOn.avg ?? '–'}${u}</b> (<b>${q.ratioAvg ?? '–'}×</b>)`
+          + ` · peak ${q.substrate.peak ?? '–'}${u} vs ${q.alwaysOn.peak ?? '–'}${u} · ${sm.window.duration}, ${sm.window.samples} samples`;
+      return;
+    }
     if (!p || curTab === 'fairness'){ cap.textContent = ''; return; }
     const fmtMem = v => v >= 10240 ? `${(v / 1024).toFixed(1)}Gi` : `${Math.round(v)}Mi`;
     if (curTab === 'cpu' || curTab === 'mem'){
@@ -1755,7 +1810,15 @@
     renderLegend();
     renderCaption();
     if (curTab === 'fairness') return drawFairness(g, W, H);
-    if (points.length < 2) return;
+    const isWin = curTab === 'window' || curTab === 'windowmem';
+    const data = isWin ? (winState?.series ?? []) : points;
+    if (isWin && data.length < 2){
+      g.font = '9px IBM Plex Mono, monospace'; g.fillStyle = '#5A6180'; g.textAlign = 'left';
+      g.fillText(winState?.window ? 'window started: the line appears after the second sample'
+                                  : (sim ? 'measurement windows need --live' : 'no window yet: START WINDOW below'), 46, 30);
+      return;
+    }
+    if (data.length < 2) return;
     const pad = { l: 46, r: 10, t: 10, b: 18 };
     const iw = W - pad.l - pad.r, ih = H - pad.t - pad.b;
     // Reserved capacity is the honest comparison: always-on pods reserve
@@ -1770,13 +1833,16 @@
                  p => p.benchMem ?? (p.agents ?? 0) * (p.unitMem ?? 128), p => p.wMem ?? 0],
       active:   [p => p.active, null, null],
       capacity: [p => p.slots ? Math.round(p.active / p.slots * 100) : 0, () => 100, null],
+      // window series: [t, sub cpu, always-on cpu, control plane cpu, sub mem, always-on mem, control plane mem]
+      window:   [p => p[1], p => p[2], p => p[1] + (p[3] ?? 0)],
+      windowmem:[p => p[4], p => p[5], p => p[4] + (p[6] ?? 0)],
     }[curTab];
-    const solidV = points.map(sel[0]);
-    const dotV = sel[1] ? points.map(sel[1]) : null;
-    const areaV = sel[2] ? points.map(sel[2]) : null;
+    const solidV = data.map(sel[0]);
+    const dotV = sel[1] ? data.map(sel[1]) : null;
+    const areaV = sel[2] ? data.map(sel[2]) : null;
     let max = Math.max(...solidV, ...(dotV ?? [0]), ...(areaV ?? [0]), 1) * 1.15;
     if (curTab === 'capacity') max = 110;
-    const x = i => pad.l + i / (points.length - 1) * iw;
+    const x = i => pad.l + i / (data.length - 1) * iw;
     const y = v => pad.t + ih - (v / max) * ih;
     g.font = '9px IBM Plex Mono, monospace';
     for (let i = 0; i <= 4; i++){                        // grid + axis labels
@@ -1784,7 +1850,7 @@
       g.strokeStyle = 'rgba(138,145,168,.12)'; g.beginPath();
       g.moveTo(pad.l, yy); g.lineTo(W - pad.r, yy); g.stroke();
       g.fillStyle = '#5A6180'; g.textAlign = 'right';
-      g.fillText(Math.round(v) + ({cpu:'m',mem:'Mi',active:'',capacity:'%'}[curTab]), pad.l - 6, yy + 3);
+      g.fillText(Math.round(v) + ({cpu:'m',mem:'Mi',active:'',capacity:'%',window:'m',windowmem:'Mi'}[curTab]), pad.l - 6, yy + 3);
     }
     const line = (vals, color, dash, fill) => {
       g.setLineDash(dash); g.strokeStyle = color; g.lineWidth = 1.6;
@@ -1794,8 +1860,9 @@
       if (fill){ g.lineTo(x(vals.length - 1), y(0)); g.lineTo(x(0), y(0)); g.closePath();
                  g.fillStyle = fill; g.fill(); }
     };
-    if (areaV) line(areaV, 'rgba(255,180,84,.35)', [], 'rgba(255,180,84,.07)');
-    line(solidV, '#FFB454', [], areaV ? undefined : 'rgba(255,180,84,.08)');
+    if (areaV && isWin) line(areaV, 'rgba(255,180,84,.4)', [2, 3]);
+    else if (areaV) line(areaV, 'rgba(255,180,84,.35)', [], 'rgba(255,180,84,.07)');
+    line(solidV, '#FFB454', [], areaV && !isWin ? undefined : 'rgba(255,180,84,.08)');
     if (dotV) line(dotV, '#7DD6E8', [5, 4]);
     if (curTab === 'active'){                            // running average
       let s = 0; const avg = solidV.map((v, i) => (s += v, s / (i + 1)));
@@ -1805,6 +1872,8 @@
     g.fillStyle = '#FFB454'; g.beginPath();
     g.arc(x(solidV.length - 1), y(last), 2.5, 0, 7); g.fill();
     g.textAlign = 'left'; g.fillStyle = '#8A91A8';
+    if (isWin){ g.fillText(`window ${winState.window.duration}${winState.window.running ? ' so far' : ''}`
+                              + `${winState.window.label ? ' · ' + winState.window.label : ''}`, pad.l, H - 5); return; }
     const span = Math.round((points[points.length-1].t - points[0].t) / 60000);
     g.fillText(`last ${span || '<1'} min`, pad.l, H - 5);
   }
@@ -1855,7 +1924,7 @@
     document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
     b.classList.add('active'); curTab = b.dataset.g; drawChart();
   });
-  // deep-link a tab: #cpu #mem #active #capacity #fairness
+  // deep-link a tab: #cpu #mem #active #capacity #fairness #window #windowmem
   const wantTab = location.hash.slice(1);
   if (LEGENDS[wantTab]){
     document.querySelectorAll('.tab').forEach(t =>
@@ -1863,6 +1932,80 @@
     curTab = wantTab;
   }
   addEventListener('resize', drawChart);
+
+  // ── measurement window + always-on assumption ──────────
+  // The server samples and keeps the window (it survives closing this tab);
+  // the board only starts / stops it, edits the assumption, and draws it.
+  let winState = null;
+  const esc = t => String(t ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+  const UF = ['cpuRequestM','memRequestMi','cpuLimitM','memLimitMi'];
+  let unitShown = '';
+  function renderUnit(u){
+    if (!u) return;
+    const key = JSON.stringify(u);
+    if (key === unitShown) return;          // do not overwrite what someone is typing
+    unitShown = key;
+    for (const f of UF) $('u-' + f).value = u[f];
+    $('u-fromAgentSpecs').checked = !!u.fromAgentSpecs;
+  }
+  function renderWindow(){
+    const w = winState?.window, sm = winState?.summary;
+    renderUnit(winState?.unit);
+    $('w-go').textContent = w?.running ? 'STOP WINDOW' : 'START WINDOW';
+    $('w-go').classList.toggle('rec', !!w?.running);
+    for (const id of ['w-csv','w-json']) $(id).classList.toggle('off', !w);
+    if (!w){ $('w-status').innerHTML = sim ? 'measurement windows need <b>--live</b>' : 'no window recorded'; $('w-sum').innerHTML = ''; return; }
+    $('w-status').innerHTML = `${w.running ? '● recording' : 'recorded'} <b>${w.duration}</b>`
+      + `${w.plannedDuration ? ` of ${w.plannedDuration}` : ''} · ${w.samples} samples every ${w.intervalS}s`
+      + `${w.missedSamples ? ` · ${w.missedSamples} skipped (controller down)` : ''}`
+      + `${w.stopReason ? ` · ${esc(w.stopReason)}` : ''}${w.out ? ` · writing ${esc(w.out)}.csv/.json` : ''}`;
+    const f = (x, u = '') => x == null ? '–' : `${x}${u}`;
+    const row = (name, q, u) => `${name}: Substrate avg <b>${f(q.substrate.avg, u)}</b> · p95 ${f(q.substrate.p95, u)} · peak ${f(q.substrate.peak, u)}`
+      + ` — always-on avg <b>${f(q.alwaysOn.avg, u)}</b> · p95 ${f(q.alwaysOn.p95, u)} · peak ${f(q.alwaysOn.peak, u)}`
+      + ` — <b>${f(q.ratioAvg, '×')}</b> avg, ${f(q.ratioPeak, '×')} at peak, ${f(q.ratioAvgWithControlPlane, '×')} with control plane`;
+    const wk = sm.work;
+    $('w-sum').innerHTML = [
+      row('CPU requests', sm.cpuRequests, 'm'), row('Memory requests', sm.memRequests, 'Mi'),
+      row('CPU limits', sm.cpuLimits, 'm'), row('Memory limits', sm.memLimits, 'Mi'),
+      `Reserved over the window: Substrate <b>${f(sm.cpuRequests.substrateHours)}</b> core-h (${f(sm.cpuRequests.substratePlusControlPlaneHours)} with control plane) vs always-on <b>${f(sm.cpuRequests.alwaysOnHours)}</b> core-h · `
+        + `<b>${f(sm.memRequests.substrateHours)}</b> GiB-h (${f(sm.memRequests.substratePlusControlPlaneHours)}) vs <b>${f(sm.memRequests.alwaysOnHours)}</b> GiB-h`,
+      `Work: <b>${f(wk.activeAgentHours)}</b> active agent-hours (${f(wk.actorHours)} actor-hours) vs <b>${f(wk.alwaysOnAgentHours)}</b> always-on agent-hours`
+        + ` (${f(wk.busyShareOfAlwaysOnPct, '%')}) · agents active avg ${f(sm.agents.active.avg)}, peak ${f(sm.agents.active.peak)} of ${f(sm.agents.ready.avg)} · slot occupancy avg ${f(sm.agents.slotOccupancyPct.avg, '%')}, peak ${f(sm.agents.slotOccupancyPct.peak, '%')}`,
+      ...(winState.assumptions ?? []).map(l => `<span style="color:var(--faint)">· ${esc(l)}</span>`),
+    ].join('<br>');
+  }
+  async function refreshWindow(){
+    try { const j = await (await fetch('/window')).json(); winState = j; renderWindow(); if (curTab.startsWith('window')) drawChart(); } catch {}
+  }
+  $('w-go').onclick = async () => {
+    const running = winState?.window?.running;
+    const body = running ? { action: 'stop' }
+      : { action: 'start', interval: $('w-interval').value.trim() || '30s', duration: $('w-duration').value.trim(), label: $('w-label').value.trim() };
+    try {
+      const j = await (await fetch('/window', { method: 'POST', body: JSON.stringify(body) })).json();
+      if (!j.ok){ $('w-status').innerHTML = `<span class="werr">${esc(j.error)}</span>`; return; }
+      log('info', `<b>window</b> ${running ? 'stopped — download CSV / JSON below the chart' : `started: every ${esc(body.interval)}${body.duration ? ` for ${esc(body.duration)}` : ' until STOP'}`}`);
+      refreshWindow();
+    } catch { $('w-status').innerHTML = '<span class="werr">request failed: is Scope running?</span>'; }
+  };
+  async function postUnit(body){
+    $('u-err').textContent = '';
+    try {
+      const j = await (await fetch('/assumptions', { method: 'POST', body: JSON.stringify(body) })).json();
+      if (!j.ok){ $('u-err').textContent = j.error; return; }
+      unitShown = ''; renderUnit(j.unit); $('u-deploy').value = '';
+      log('info', `<b>always-on</b> one pod per agent: requests ${j.unit.cpuRequestM}m / ${j.unit.memRequestMi}Mi, limits ${j.unit.cpuLimitM}m / ${j.unit.memLimitMi}Mi (${esc(j.unit.source)})`);
+      refreshWindow();
+    } catch { $('u-err').textContent = 'request failed: is Scope running?'; }
+  }
+  $('u-apply').onclick = () => {
+    const dep = $('u-deploy').value.trim();
+    if (dep) return postUnit({ fromDeployment: dep, fromAgentSpecs: $('u-fromAgentSpecs').checked });
+    const b = { fromAgentSpecs: $('u-fromAgentSpecs').checked };
+    for (const f of UF) b[f] = $('u-' + f).value.trim();
+    postUnit(b);
+  };
+  $('u-reset').onclick = () => postUnit({ reset: true });
 
   // queue lane, empty: say so — unless the router is holding requests this
   // board did not send (kagent UI, Telegram, another Scope / stimulator)
@@ -1963,13 +2106,22 @@
           + `counting from ${ctrBase.why} at ${new Date(ctrBase.at).toTimeString().slice(0, 8)}`;
         routerParked = ev.parked ?? 0; ownInflight = ev.ownInflight ?? 0; laneText();
         break; }
+      case 'window':
+        winState = ev;
+        renderWindow();
+        if (curTab.startsWith('window')) drawChart();
+        break;
       case 'telemetry_basis': {
         const u = ev.unit ?? {}, bk = ev.booking ?? {};
+        renderUnit(u);
         const inc = (ev.pools ?? []).filter(p => p.inChart !== false);
         const pools = (ev.pools ?? []).map(p => `<b>${p.name}</b>: ${p.basis}`).join(' · ');
         const nAg = inc.reduce((s2, p) => s2 + (p.agents ?? 0), 0);
         $('basis').innerHTML = `substrate reserved = ${pools || '—'}<br>`
-          + `always-on baseline = the same pools' ${nAg || ''} Ready agents × <b>${u.cpu}m / ${u.mem}Mi</b> — ASSUMPTION: ${u.source}<br>`
+          + `always-on baseline = the same pools' ${nAg || ''} Ready agents × <b>${u.cpuRequestM}m / ${u.memRequestMi}Mi</b> requests`
+          + ` (limits ${u.cpuLimitM}m / ${u.memLimitMi}Mi) — ASSUMPTION: ${esc(u.source)}`
+          + (u.fromAgentSpecs ? ` · Agent specs that set resources price their own agent (${ev.specAgents ?? 0} of ${ev.agents ?? '?'} do)` : '') + '<br>'
+          + (ev.controlPlane ? `Substrate control plane (${ev.controlPlane.ns}, ${ev.controlPlane.pods} pods) requests ${ev.controlPlane.cpuRequestM}m / ${ev.controlPlane.memRequestMi}Mi: in the Window summary, not in this line<br>` : '')
           + `each actor is booked on a worker at ${bk.cpuM}m / ${bk.memMi}Mi (${bk.source ?? ''}) · actual use = kubelet stats of worker pods`;
         break; }
       case 'reset':
@@ -2147,6 +2299,8 @@
           $('reset').style.display = sim ? 'none' : '';
           $('autoscale').style.display = sim ? 'none' : '';
           $('demo').style.display = sim ? 'none' : '';
+          for (const id of ['w-go','u-apply','u-reset']) $(id).disabled = sim;
+          renderWindow();
           if (!sim) stopSim();
           return; }
         if (!sim && conn !== 'ok') setConn('ok');

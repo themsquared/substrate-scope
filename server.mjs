@@ -20,15 +20,30 @@
 // silently blank board.
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { execFile, spawn } from 'node:child_process';
 import { join, dirname, extname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { kagent, STATE, ON_WORKER, deSuffix, ownMessage, sourceOf, replyOf, cpuMillis, bytesOf } from './lib/kagent.mjs';
+import { DEFAULT_UNIT, makeUnit, parseDuration, fmtDuration, summarize, summaryLines, assumptionLines, rows, toCSV, toJSON, alwaysOn } from './lib/window.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), 'public');
 const LIVE = process.argv.includes('--live');
+// Headless measurement window (see "Measuring over a period" in README.md):
+//   node server.mjs --live --record 8h --interval 30s --out ./scope-window
+// starts a window at boot, rewrites <out>.csv / <out>.json after every
+// sample, and exits when the window ends (Ctrl-C ends it early and still
+// writes both files).
+const argOf = name => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
+const RECORD = argOf('--record');
+const RECORD_INTERVAL = argOf('--interval') ?? process.env.SCOPE_WINDOW_INTERVAL ?? '30s';
+const RECORD_OUT = argOf('--out');
+const RECORD_LABEL = argOf('--label') ?? '';
+if (RECORD !== undefined && !LIVE) { console.error('[scope] --record needs --live (it measures a real cluster)'); process.exit(2); }
+if (RECORD !== undefined && RECORD !== 'until-stopped' && !parseDuration(RECORD)) {
+  console.error(`[scope] --record ${RECORD}: not a duration (try 90s, 15m, 8h, 1h30m, 2d, or until-stopped)`); process.exit(2); }
+if (RECORD !== undefined && !parseDuration(RECORD_INTERVAL)) { console.error(`[scope] --interval ${RECORD_INTERVAL}: not a duration`); process.exit(2); }
 const PORT = Number(process.env.PORT || 8123);
 // Loopback only by default: the board's POST endpoints fire billable chats and
 // scale pools, so they must not be reachable from venue Wi-Fi. HOST=0.0.0.0
@@ -229,7 +244,47 @@ const server = createServer(async (req, res) => {
     } catch (e) { return json(res, { ok: false, items: [], error: String(e.message).slice(0, 160) }); }
   }
   if (path === '/status') return json(res, { mode, version: versions, health, snapshot: state.lastSnap ?? null,
-                                             router: routerStats, queue: lastQueue, autoscale, demoRun, chats: chatsSent });
+                                             router: routerStats, queue: lastQueue, autoscale, demoRun, chats: chatsSent,
+                                             window: win ? windowStatus().window : null });
+  // ── measurement window: Substrate vs always-on over a period ──────────────
+  if (path === '/window' && req.method === 'POST') {
+    let b; try { b = JSON.parse(await readBody(req) || '{}'); } catch { return json(res, { ok: false, error: 'bad JSON' }, 400); }
+    if (b.action === 'stop') { const r = stopWindow('stopped'); return json(res, r.error ? { ok: false, ...r } : r, r.error ? 409 : 200); }
+    if (b.action !== 'start') return json(res, { ok: false, error: 'action must be start or stop' }, 400);
+    const intervalMs = parseDuration(b.interval ?? '30s');
+    const durationMs = b.duration == null || b.duration === '' ? null : parseDuration(b.duration);
+    if (!intervalMs) return json(res, { ok: false, error: `interval ${b.interval}: not a duration (e.g. 30s, 5m)` }, 400);
+    if (b.duration != null && b.duration !== '' && !durationMs) return json(res, { ok: false, error: `duration ${b.duration}: not a duration (e.g. 1h, 8h, 2d; empty = until stopped)` }, 400);
+    const r = startWindow({ intervalMs, durationMs, label: b.label ?? '' });
+    return json(res, r.error ? { ok: false, ...r } : r, r.error ? 409 : 200);
+  }
+  if (path === '/window') return json(res, { ok: true, ...windowStatus() });
+  if (path === '/window.csv' || path === '/window.json') {
+    if (!win) return json(res, { ok: false, error: 'no window recorded yet: POST /window {"action":"start"} first' }, 404);
+    const u = exportUnit(url.searchParams);
+    if (u.error) return json(res, { ok: false, error: u.error }, 400);
+    const stamp = new Date(win.startedAt).toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const csv = path.endsWith('.csv');
+    res.writeHead(200, { 'Content-Type': csv ? 'text/csv; charset=utf-8' : 'application/json',
+                         'Content-Disposition': `${url.searchParams.has('inline') ? 'inline' : 'attachment'}; filename="scope-window-${stamp}.${csv ? 'csv' : 'json'}"` });
+    return res.end(csv ? toCSV(win, u.unit) : JSON.stringify(toJSON(win, u.unit), null, 2) + '\n');
+  }
+  if (path === '/assumptions') {
+    if (req.method === 'POST') {
+      let b; try { b = JSON.parse(await readBody(req) || '{}'); } catch { return json(res, { ok: false, error: 'bad JSON' }, 400); }
+      const r = b.reset ? makeUnit({}, DEFAULT_UNIT)
+              : b.fromDeployment ? await unitFromDeployment(b.fromDeployment)
+              : makeUnit(b, unit);
+      if (r.error) return json(res, { ok: false, error: r.error }, 400);
+      if (b.fromDeployment && b.fromAgentSpecs !== undefined) r.unit.fromAgentSpecs = !!b.fromAgentSpecs;
+      unit = r.unit;
+      console.log(`[scope] always-on assumption → requests ${unit.cpuRequestM}m / ${unit.memRequestMi}Mi, limits ${unit.cpuLimitM}m / ${unit.memLimitMi}Mi`
+        + `, from Agent specs ${unit.fromAgentSpecs ? 'ON' : 'OFF'} (${unit.source})`);
+      send({ type: 'telemetry_basis', ...telemetryBasis() });
+      if (win) { send({ type: 'window', ...windowStatus() }); if (win.out) writeWindowFiles(); }
+    }
+    return json(res, { ok: true, unit, default: DEFAULT_UNIT, specPaths: SPEC_PATHS, ...(win ? { lines: assumptionLines(win, unit) } : {}) });
+  }
   if (path === '/metrics.json') return json(res, { points: metrics.slice(-100), basis: telemetryBasis(), router: routerStats });
   if (path === '/events') {
     res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
@@ -270,11 +325,59 @@ let booking = { cpu: 1000, mem: 2 ** 30, source: 'kagent default (cpu 1 / memory
 let versions = {};
 const poolByName = name => state.pools[name || DEFAULT_POOL] ?? (name ? null : Object.values(state.pools)[0]) ?? null;
 
+// Where an Agent can carry its own pod resources. kagent v1alpha2 Agents
+// (0.x, and declarative/BYO agents that run as always-on Deployments) use
+// spec.declarative.deployment.resources / spec.byo.deployment.resources.
+// SCOPE_AGENT_RESOURCES_PATHS (comma-separated dotted paths) points it
+// elsewhere for another Agent schema.
+const SPEC_PATHS = (process.env.SCOPE_AGENT_RESOURCES_PATHS || 'spec.declarative.deployment.resources,spec.byo.deployment.resources')
+  .split(',').map(x => x.trim()).filter(Boolean);
+const dig = (o, path) => path.split('.').reduce((v, k) => v?.[k], o);
+// {requests, limits} (one container) or a pod spec's containers -> unit fields
+function resourcesOf(r) {
+  const out = {};
+  if (!r) return out;
+  if (r.requests?.cpu) out.cpuRequestM = cpuMillis(r.requests.cpu);
+  if (r.requests?.memory) out.memRequestMi = Math.round(bytesOf(r.requests.memory) / 2 ** 20);
+  if (r.limits?.cpu) out.cpuLimitM = cpuMillis(r.limits.cpu);
+  if (r.limits?.memory) out.memLimitMi = Math.round(bytesOf(r.limits.memory) / 2 ** 20);
+  return out;
+}
+function podResources(podSpec) {
+  const sum = { cpuRequestM: 0, memRequestMi: 0, cpuLimitM: 0, memLimitMi: 0 };
+  for (const c of podSpec?.containers ?? []) {
+    const r = resourcesOf(c.resources);
+    for (const k of Object.keys(sum)) sum[k] += r[k] ?? 0;
+  }
+  return sum;
+}
+function agentSpecResources(a) {
+  for (const path of SPEC_PATHS) {
+    const r = resourcesOf(dig(a, path));
+    if (Object.keys(r).length) return { ...r, path };
+  }
+  return null;
+}
+// The Substrate control plane reserves capacity the always-on model does not
+// need: ate-api-server, atenet-router, atelet (one per node), the snapshot
+// store. Its Running pods' requests/limits are reported next to the ratio.
+const CP_NS = process.env.SUBSTRATE_NAMESPACE || 'ate-system';
+let controlPlane = null;       // { cpuRequestM, ..., pods } or null if not readable
+async function refreshControlPlane() {
+  const pods = await kubectl(['get', 'pods', '-n', CP_NS, '-o', 'json']);
+  if (!pods) { controlPlane = null; return; }
+  const running = (pods.items ?? []).filter(p => p.status?.phase === 'Running');
+  const sum = { cpuRequestM: 0, memRequestMi: 0, cpuLimitM: 0, memLimitMi: 0, pods: running.length };
+  for (const p of running) { const r = podResources(p.spec); for (const k of Object.keys(r)) sum[k] += r[k]; }
+  controlPlane = sum;
+}
+
 async function refreshKube() {
   const [ag, hs, wp] = await Promise.all([
     kubectl(['get', 'agents.api.kagent.dev', '-A', '-o', 'json']),
     kubectl(['get', 'harnesses.api.kagent.dev', '-A', '-o', 'json']),
     kubectl(['get', 'workerpools.ate.dev', '-A', '-o', 'json']),
+    refreshControlPlane(),
   ]);
   if (wp) {
     const pools = {};
@@ -302,6 +405,7 @@ async function refreshKube() {
         ns, harness, pool: poolOf.get(`${ns}/${harness}`) ?? null,
         ready: (a.status?.conditions ?? []).some(c => c.type === 'Ready' && c.status === 'True'),
         description: a.spec?.template?.inline?.description ?? '',
+        resources: agentSpecResources(a),
       };
     }
     agentRoutes = routes;
@@ -380,6 +484,8 @@ process.on('exit', () => { shuttingDown = true; killChildren(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) process.on(sig, () => {
   shuttingDown = true;
   killChildren();
+  // a window being written to disk ends cleanly: final sample, both files
+  if (win && !win.stoppedAt && win.out) stopWindow(`interrupted (${sig})`);
   process.exit(0);
 });
 
@@ -529,6 +635,7 @@ async function poll() {
     if (!snap) return;
     checkHealth(snap);
     state.lastSnap = { type: 'snapshot', ...snap };
+    if (snap.controller === 'kagent1') windowTick(snap);
     send(state.lastSnap);
   } finally { polling = false; }
 }
@@ -671,14 +778,38 @@ const METRICS_MAX = 1200;      // ~1h at 3s
 let nodes = [];
 // Always-on baseline: what ONE agent would reserve as an always-on pod. kagent
 // 1.0 has no always-on agents to measure, so this is an explicit, labelled
-// assumption: kagent v0.10.5's default Agent Deployment REQUESTS
+// assumption, by default kagent v0.10.5's default Agent Deployment
 // (go/core/internal/controller/translator/agent/deployments.go: requests
-// cpu 100m / memory 384Mi; limits 2000m / 1Gi). Override with UNIT_CPU_M /
-// UNIT_MEM_MI / UNIT_SOURCE.
-const unit = { cpu: Number(process.env.UNIT_CPU_M) || 100, mem: Number(process.env.UNIT_MEM_MI) || 384,
-               source: process.env.UNIT_SOURCE || (process.env.UNIT_CPU_M || process.env.UNIT_MEM_MI
-                 ? 'UNIT_CPU_M / UNIT_MEM_MI (set by operator)'
-                 : 'kagent v0.10.5 always-on Agent Deployment default requests (100m CPU / 384Mi)') };
+// cpu 100m / memory 384Mi; limits 2000m / 1Gi). Set your own with
+// UNIT_CPU_M / UNIT_MEM_MI (requests), UNIT_CPU_LIMIT_M / UNIT_MEM_LIMIT_MI
+// (limits), UNIT_SOURCE; UNIT_FROM_DEPLOYMENT=<ns>/<name> copies them from an
+// existing Deployment's pod template; UNIT_FROM_AGENTS=1 lets an Agent spec
+// that sets resources price that agent. The board's ALWAYS-ON form and
+// POST /assumptions change it while Scope runs.
+let unit = (() => {
+  const env = process.env;
+  const anySet = ['UNIT_CPU_M', 'UNIT_MEM_MI', 'UNIT_CPU_LIMIT_M', 'UNIT_MEM_LIMIT_MI'].some(k => env[k]);
+  const r = makeUnit({ cpuRequestM: env.UNIT_CPU_M, memRequestMi: env.UNIT_MEM_MI, cpuLimitM: env.UNIT_CPU_LIMIT_M,
+                       memLimitMi: env.UNIT_MEM_LIMIT_MI, fromAgentSpecs: env.UNIT_FROM_AGENTS === '1',
+                       source: env.UNIT_SOURCE || (anySet ? 'UNIT_* environment variables (set by operator)' : '') });
+  if (r.error) { console.error(`[scope] always-on unit: ${r.error}`); process.exit(2); }
+  return r.unit;
+})();
+// Copy the unit from a Deployment you already run always-on (all containers
+// of its pod template summed). Fields the template leaves unset keep their
+// current value, and the source says which ones came from where.
+async function unitFromDeployment(ref, base = unit) {
+  const [ns, name] = String(ref).includes('/') ? String(ref).split('/') : [KAGENT_NS, String(ref)];
+  if (!/^[a-z0-9.-]+$/.test(ns ?? '') || !/^[a-z0-9.-]+$/.test(name ?? '')) return { error: `bad Deployment reference ${ref} (want <namespace>/<name>)` };
+  const r = await run(['get', 'deployment', name, '-n', ns, '-o', 'json']);
+  if (!r.ok) return { error: `kubectl get deployment ${name} -n ${ns}: ${r.err.trim().slice(0, 160)}` };
+  const pr = podResources(JSON.parse(r.out).spec?.template?.spec);
+  const got = Object.fromEntries(Object.entries(pr).filter(([, v]) => v > 0));
+  if (!Object.keys(got).length) return { error: `Deployment ${ns}/${name} sets no requests or limits` };
+  const missing = Object.keys(pr).filter(k => !(k in got));
+  return makeUnit({ ...got, source: `Deployment ${ns}/${name} pod template, all containers summed (read ${new Date().toISOString()})`
+    + (missing.length ? `; not set there, kept from before: ${missing.join(', ')}` : '') }, base);
+}
 // Like for like: the chart compares a pool's reserved capacity with what ITS
 // agents would reserve always-on. A pool without pod requests has no measured
 // reservation, so it is left out of BOTH lines (and named in the footnote)
@@ -697,49 +828,184 @@ function telemetryBasis() {
     requests: p.requests, limits: p.limits, agents: agentsIn(p.name), inChart: inChart.includes(p),
     basis: !inChart.includes(p) ? `left out of the chart: no pod requests set, so nothing measured to compare (${agentsIn(p.name)} agents)`
          : p.requests ? `worker pod requests ${p.requests.cpu}m / ${p.requests.mem}Mi × pods, vs its ${agentsIn(p.name)} agents`
-                      : `no pod requests set — slots × unit (${p.slots} × ${unit.cpu}m / ${unit.mem}Mi), vs its ${agentsIn(p.name)} agents`,
+                      : `no pod requests set — slots × unit (${p.slots} × ${unit.cpuRequestM}m / ${unit.memRequestMi}Mi), vs its ${agentsIn(p.name)} agents`,
   }));
-  return { unit, fallback, booking: { cpuM: booking.cpu, memMi: Math.round(booking.mem / 2 ** 20), source: booking.source }, pools };
+  const m = measure();
+  return { unit, fallback, booking: { cpuM: booking.cpu, memMi: Math.round(booking.mem / 2 ** 20), source: booking.source }, pools,
+           specAgents: m?.specAgents ?? 0, agents: m?.agents ?? 0, specPaths: SPEC_PATHS,
+           controlPlane: controlPlane && { ns: CP_NS, ...controlPlane } };
 }
-async function sampleMetrics() {
+// What Substrate reserves right now against the always-on equivalent, from
+// state already polled (no cluster calls): the shared basis of the live
+// chart and of a measurement window.
+function measure() {
   const snap = state.lastSnap;
-  if (!snap || snap.controller !== 'kagent1') return;
-  if (!nodes.length) nodes = ((await kubectl(['get', 'nodes', '-o', 'json']))?.items ?? []).map(n => n.metadata.name);
-  const { inChart } = chartPools();
+  if (!snap || snap.controller !== 'kagent1') return null;
+  const { all, inChart, fallback } = chartPools();
   const charted = new Set(inChart.map(p => p.name));
-  const workerPods = new Set((state.lastInv?.workers ?? []).filter(w => charted.has(w.worker_pool))
-    .map(w => `${w.worker_namespace}/${w.worker_pod}`));
-  let wCpu = 0, wMem = 0;
-  for (const n of nodes) {
-    const s = await raw(`/api/v1/nodes/${n}/proxy/stats/summary`, 5000);
-    if (!s) continue;
-    let j; try { j = JSON.parse(s); } catch { continue; }
-    for (const p of j.pods ?? [])
-      if (workerPods.has(`${p.podRef.namespace}/${p.podRef.name}`)) {
-        wCpu += ((p.cpu ?? {}).usageNanoCores ?? 0) / 1e6;
-        wMem += ((p.memory ?? {}).workingSetBytes ?? 0) / 2 ** 20;
-      }
-  }
-  let resCpu = 0, resMem = 0;
+  const invWorkers = state.lastInv?.workers ?? [];
+  const sub = { cpuRequestM: 0, memRequestMi: 0, cpuLimitM: 0, memLimitMi: 0 };
+  let pods = 0, slots = 0;
   for (const p of inChart) {
-    const pods = (state.lastInv?.workers ?? []).filter(w => w.worker_pool === p.name).length;
-    if (p.requests) { resCpu += p.requests.cpu * pods; resMem += p.requests.mem * pods; }
-    else { resCpu += p.slots * unit.cpu; resMem += p.slots * unit.mem; }
+    const n = invWorkers.filter(w => w.worker_pool === p.name).length;
+    pods += n; slots += p.slots ?? 0;
+    if (p.requests) { sub.cpuRequestM += p.requests.cpu * n; sub.memRequestMi += p.requests.mem * n; }
+    else { sub.cpuRequestM += (p.slots ?? 0) * unit.cpuRequestM; sub.memRequestMi += (p.slots ?? 0) * unit.memRequestMi; }
+    if (p.limits) { sub.cpuLimitM += (p.limits.cpu || 0) * n; sub.memLimitMi += (p.limits.mem || 0) * n; }
   }
-  const agents = Object.values(agentRoutes).filter(r => r.ready && charted.has(r.pool)).length
-              || Object.values(agentRoutes).filter(r => r.ready).length || snap.actorTemplates.length;
-  const active = snap.workers.filter(w => w.actorId).length;
-  const point = {
-    t: Date.now(), wCpu: Math.round(wCpu), wMem: Math.round(wMem),
-    resCpu: Math.round(resCpu), resMem: Math.round(resMem),
-    benchCpu: agents * unit.cpu, benchMem: agents * unit.mem, unitCpu: unit.cpu, unitMem: unit.mem,
-    active, slots: totalSlots(), queued: lastQueue.waiting.length, parked: routerStats.parked ?? 0,
-    agents, pods: workerPods.size,
+  let list = Object.entries(agentRoutes).filter(([, r]) => r.ready && charted.has(r.pool));
+  if (!list.length) list = Object.entries(agentRoutes).filter(([, r]) => r.ready);
+  const agents = list.length || snap.actorTemplates.length;
+  const spec = {};
+  for (const [, r] of list) for (const [f, v] of Object.entries(r.resources ?? {}))
+    if (f !== 'path') { const e = spec[f] ??= { sum: 0, n: 0 }; e.sum += v; e.n++; }
+  const on = snap.workers.filter(w => w.actorId && charted.has(w.workerPool));
+  return {
+    t: Date.now(), pods, slots, actors: on.length, agents, activeAgents: new Set(on.map(w => w.actorTemplate)).size,
+    agentsOn: new Set(on.map(w => w.actorTemplate)), sub, spec,
+    specAgents: list.filter(([, r]) => r.resources).length,
+    cp: controlPlane ? { cpuRequestM: controlPlane.cpuRequestM, memRequestMi: controlPlane.memRequestMi,
+                         cpuLimitM: controlPlane.cpuLimitM, memLimitMi: controlPlane.memLimitMi } : null,
+    queued: lastQueue.waiting.length, parked: routerStats.parked ?? 0,
+    pools: [...charted], excluded: all.filter(p => !charted.has(p.name)).map(p => p.name), fallback,
+    limitsMissing: inChart.filter(p => !p.limits).map(p => p.name),
   };
-  metrics.push(point);
-  if (metrics.length > METRICS_MAX) metrics.shift();
-  send({ type: 'metrics', p: point });
-  autoscaleTick();
+}
+let sampling = false;
+let usage = { cpuM: null, memMi: null, ok: null, at: 0 };   // newest kubelet reading of the compared worker pods
+async function sampleMetrics() {
+  if (sampling) return;          // a slow kubelet round must not stack up behind itself
+  sampling = true;
+  try {
+    const snap = state.lastSnap;
+    const m = measure();
+    if (!m) return;
+    if (!nodes.length) nodes = ((await kubectl(['get', 'nodes', '-o', 'json']))?.items ?? []).map(n => n.metadata.name);
+    const charted = new Set(m.pools);
+    const workerPods = new Set((state.lastInv?.workers ?? []).filter(w => charted.has(w.worker_pool))
+      .map(w => `${w.worker_namespace}/${w.worker_pod}`));
+    let wCpu = 0, wMem = 0, read = 0;
+    for (const n of nodes) {
+      const s = await raw(`/api/v1/nodes/${n}/proxy/stats/summary`, 5000);
+      if (!s) continue;
+      let j; try { j = JSON.parse(s); } catch { continue; }
+      read++;
+      for (const p of j.pods ?? [])
+        if (workerPods.has(`${p.podRef.namespace}/${p.podRef.name}`)) {
+          wCpu += ((p.cpu ?? {}).usageNanoCores ?? 0) / 1e6;
+          wMem += ((p.memory ?? {}).workingSetBytes ?? 0) / 2 ** 20;
+        }
+    }
+    usage = read ? { cpuM: Math.round(wCpu), memMi: Math.round(wMem), ok: true, at: Date.now() }
+                 : { cpuM: null, memMi: null, ok: false, at: Date.now() };
+    const ao = alwaysOn(m, unit);
+    const point = {
+      t: m.t, wCpu: usage.cpuM ?? 0, wMem: usage.memMi ?? 0,
+      resCpu: Math.round(m.sub.cpuRequestM), resMem: Math.round(m.sub.memRequestMi),
+      benchCpu: ao.cpuRequestM, benchMem: ao.memRequestMi, unitCpu: unit.cpuRequestM, unitMem: unit.memRequestMi,
+      active: snap.workers.filter(w => w.actorId).length, slots: totalSlots(), queued: m.queued, parked: m.parked,
+      agents: m.agents, pods: workerPods.size,
+    };
+    metrics.push(point);
+    if (metrics.length > METRICS_MAX) metrics.shift();
+    send({ type: 'metrics', p: point });
+    autoscaleTick();
+  } finally { sampling = false; }
+}
+
+// ── measurement window: the comparison over a period you choose ────────────
+// Samples measure() every `interval` and keeps the raw counts (lib/window.mjs
+// prices the always-on columns and does the summary). Between samples the
+// poll loop (~800 ms) integrates agents/actors on workers, so a 5 s turn
+// counts even with a 5 min interval. Start/stop from the board, POST /window,
+// or --record (headless). One window at a time; the last one stays
+// downloadable until the next starts.
+const POLL_MS = 800;
+const WIN_MIN_INTERVAL = 3000, WIN_MAX_SAMPLES = 200_000;
+let win = null, winTimer = null, winEndTimer = null, winTickAt = 0;
+function windowTick(snap) {
+  if (!win || win.stoppedAt) return;
+  const now = Date.now();
+  // a stalled poll (controller down) is not counted as time with or without
+  // work: the gap shows as integratedSec < durationS in the summary
+  const dt = winTickAt ? Math.min(now - winTickAt, 5000) / 1000 : 0;
+  winTickAt = now;
+  if (!dt) return;
+  const charted = new Set(chartPools().inChart.map(p => p.name));
+  const on = snap.workers.filter(w => w.actorId && charted.has(w.workerPool));
+  const agentsOn = new Set(on.map(w => w.actorTemplate));
+  win.acc.busy += dt * agentsOn.size; win.acc.actor += dt * on.length; win.integratedSec += dt;
+  for (const a of agentsOn) win.perAgentSec[a] = (win.perAgentSec[a] ?? 0) + dt;
+}
+function windowSample() {
+  if (!win || win.stoppedAt) return;
+  const m = measure();
+  if (!m) { win.missed++; send({ type: 'window', ...windowStatus() }); return; }
+  const fresh = usage.ok && Date.now() - usage.at < 30_000;
+  win.samples.push({ t: m.t, pods: m.pods, slots: m.slots, actors: m.actors, agents: m.agents, activeAgents: m.activeAgents,
+    busyAgentSec: win.acc.busy, actorSec: win.acc.actor, sub: m.sub, cp: m.cp, spec: m.spec,
+    usedCpuM: fresh ? usage.cpuM : null, usedMemMi: fresh ? usage.memMi : null, queued: m.queued, parked: m.parked });
+  win.acc.busy = 0; win.acc.actor = 0;
+  win.basis = { context: KUBE_CONTEXT || '(current)', kagent: versions.kagent ?? null, substrate: versions.substrate ?? null,
+    pools: m.pools, excluded: m.excluded, fallback: m.fallback, limitsMissing: m.limitsMissing,
+    controlPlaneNs: CP_NS, controlPlanePods: controlPlane?.pods ?? null, specPaths: SPEC_PATHS, specAgents: m.specAgents,
+    agents: m.agents, pollMs: POLL_MS, booking: `${booking.cpu}m / ${Math.round(booking.mem / 2 ** 20)}Mi (${booking.source})`,
+    usageOk: usage.ok, scopeInstance: INSTANCE };
+  if (win.samples.length >= WIN_MAX_SAMPLES) return stopWindow(`sample cap (${WIN_MAX_SAMPLES}) reached`);
+  if (win.out) writeWindowFiles();
+  send({ type: 'window', ...windowStatus() });
+}
+function windowStatus(u = unit) {
+  if (!win) return { window: null, unit };
+  const s = summarize(win, u);
+  // the board's Window tabs: at most ~600 points, every Nth sample
+  const r = rows(win, u), step = Math.max(1, Math.ceil(r.length / 600));
+  const series = r.filter((_, i) => i % step === 0 || i === r.length - 1).map(x => [Date.parse(x.time_utc),
+    x.substrate_cpu_request_m, x.always_on_cpu_request_m, x.control_plane_cpu_request_m,
+    x.substrate_mem_request_mi, x.always_on_mem_request_mi, x.control_plane_mem_request_mi]);
+  return { window: { ...s.window, out: win.out ?? null }, summary: s, lines: summaryLines(s),
+           assumptions: assumptionLines(win, u), unit, series };
+}
+function startWindow({ intervalMs, durationMs = null, label = '', out = null }) {
+  if (win && !win.stoppedAt) return { error: `a window is already running (started ${new Date(win.startedAt).toISOString()}); stop it first` };
+  if (!LIVE || mode !== 'kagent1') return { error: `a window needs --live against a kagent 1.0 controller (mode: ${mode})` };
+  if (!(intervalMs >= WIN_MIN_INTERVAL)) return { error: `interval must be at least ${WIN_MIN_INTERVAL / 1000}s` };
+  if (durationMs != null && durationMs < intervalMs) return { error: 'duration must be at least one interval' };
+  win = { label: String(label).slice(0, 120), startedAt: Date.now(), intervalMs, durationMs, samples: [], missed: 0,
+          acc: { busy: 0, actor: 0 }, perAgentSec: {}, integratedSec: 0, out, basis: {} };
+  winTickAt = 0;
+  console.log(`[scope] window started: every ${fmtDuration(intervalMs)}${durationMs ? ` for ${fmtDuration(durationMs)}` : ' until stopped'}`
+    + `${out ? ` → ${out}.csv / ${out}.json` : ''}`);
+  windowSample();
+  winTimer = setInterval(windowSample, intervalMs);
+  if (durationMs) winEndTimer = setTimeout(() => stopWindow('duration reached'), durationMs);
+  return { ok: true, ...windowStatus() };
+}
+function stopWindow(reason = 'stopped') {
+  if (!win || win.stoppedAt) return { error: 'no window is running' };
+  windowSample();                // the tail since the last sample counts too
+  win.stoppedAt = Date.now(); win.stopReason = reason;
+  clearInterval(winTimer); clearTimeout(winEndTimer);
+  if (win.out) writeWindowFiles();
+  const st = windowStatus();
+  console.log(`[scope] window ended (${reason}):\n  ${st.lines.join('\n  ')}`);
+  send({ type: 'window', ...st });
+  if (RECORD !== undefined) { console.log(`[scope] wrote ${win.out}.csv and ${win.out}.json`); process.exit(0); }
+  return { ok: true, ...st };
+}
+function writeWindowFiles(u = unit) {
+  try {
+    for (const [ext, body] of [['csv', toCSV(win, u)], ['json', JSON.stringify(toJSON(win, u), null, 2) + '\n']]) {
+      writeFileSync(`${win.out}.${ext}.tmp`, body); renameSync(`${win.out}.${ext}.tmp`, `${win.out}.${ext}`);
+    }
+  } catch (e) { console.warn(`[scope] could not write ${win.out}.csv/.json: ${e.message}`); }
+}
+// ?cpuRequestM=…&memRequestMi=…&cpuLimitM=…&memLimitMi=…&fromAgentSpecs=1 on
+// an export re-prices the always-on columns for that download only
+function exportUnit(q) {
+  const keys = ['cpuRequestM', 'memRequestMi', 'cpuLimitM', 'memLimitMi', 'fromAgentSpecs', 'source'];
+  const input = Object.fromEntries(keys.filter(k => q.has(k)).map(k => [k, k === 'fromAgentSpecs' ? q.get(k) === '1' || q.get(k) === 'true' : q.get(k)]));
+  return Object.keys(input).length ? makeUnit({ ...input, source: input.source || 're-priced at export (query parameters)' }, unit) : { unit };
 }
 
 // ── autoscaler: demand-driven, per pool, in replicas ────────────────────────
@@ -1051,6 +1317,7 @@ function replayState(res) {
   if (activity.length) w({ type: 'activity_history', items: activity.slice(-200) });
   if (metrics.length) w({ type: 'metrics_history', points: metrics });
   w({ type: 'telemetry_basis', ...telemetryBasis() });
+  w({ type: 'window', ...windowStatus() });
   w({ type: 'autoscale_state', on: autoscale, pools: AUTOSCALE_POOLS });
   w({ type: 'router', ...routerStats });
   if (state.lastSnap) w(state.lastSnap);
@@ -1094,6 +1361,13 @@ server.listen(PORT, HOST, async () => {
     }, UI_PORT);
   }
   if (!kagentApi) setHealth('error', 'could not port-forward svc/kagent-controller (is kagent installed in this context?)');
+  if (process.env.UNIT_FROM_DEPLOYMENT) {
+    const r = await unitFromDeployment(process.env.UNIT_FROM_DEPLOYMENT);
+    if (r.error) { console.error(`\x1b[31m[scope] UNIT_FROM_DEPLOYMENT: ${r.error}\x1b[0m`); process.exit(2); }
+    unit = r.unit;
+  }
+  console.log(`[scope] always-on assumption: requests ${unit.cpuRequestM}m / ${unit.memRequestMi}Mi, limits ${unit.cpuLimitM}m / ${unit.memLimitMi}Mi`
+    + `, from Agent specs ${unit.fromAgentSpecs ? 'ON' : 'OFF'} (${unit.source})`);
   await detect();
   send({ type: 'mode', live: LIVE, source: mode });
   send({ type: 'versions', ...versions });
@@ -1106,4 +1380,17 @@ server.listen(PORT, HOST, async () => {
   setTimeout(() => every(3000, sampleMetrics), 3000);
   setTimeout(() => every(15_000, () => send({ type: 'telemetry_basis', ...telemetryBasis() })), 4000);
   setTimeout(() => every(3000, pollSessions), 3000);
+  if (RECORD !== undefined) {
+    // headless window: wait until the first inventory and kubelet reading are
+    // in (the first sample must not be an empty board), then start
+    const out = RECORD_OUT || join(process.cwd(), `scope-window-${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}`);
+    const t0 = Date.now();
+    const go = () => {
+      if (!(state.lastSnap?.controller === 'kagent1' && usage.at) && Date.now() - t0 < 60_000) return setTimeout(go, 1000);
+      const r = startWindow({ intervalMs: parseDuration(RECORD_INTERVAL), durationMs: RECORD === 'until-stopped' ? null : parseDuration(RECORD),
+                              label: RECORD_LABEL, out });
+      if (r.error) { console.error(`\x1b[31m[scope] --record: ${r.error}\x1b[0m`); process.exit(1); }
+    };
+    setTimeout(go, 1000);
+  }
 });
