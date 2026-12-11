@@ -9,7 +9,7 @@
     "live": "node server.mjs --live",
     "stimulate": "node stimulate.mjs"
   },
-  "engines": { "node": ">=18" },
+  "engines": { "node": ">=20.3" },
   "repository": { "type": "git", "url": "https://github.com/themsquared/substrate-scope.git" },
   "keywords": ["agent-substrate", "kagent", "kubernetes", "ai-agents", "gvisor", "visualization"],
   "author": "Mike Moore",

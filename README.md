@@ -2,112 +2,336 @@
 
 A live visualizer for [Agent Substrate](https://github.com/agent-substrate/substrate),
 the Kubernetes-native runtime that runs AI agents as snapshot-backed actors in
-gVisor sandboxes instead of always-on pods.
+gVisor sandboxes instead of always-on pods, driven through
+[kagent](https://kagent.dev/) 1.0.
 
 ![Substrate Scope](docs/scope.png)
 
-`kubectl get pods` makes substrate look boring because the interesting state
-is not in pods. Substrate Scope shows the runtime the way it actually works:
+`kubectl get pods` makes Substrate look boring because the interesting state
+is not in pods: 19 agents, 3 worker pods. Substrate Scope shows the runtime the
+way it actually works:
 
-- **WorkerPool bays** across the top: each pre-warmed gVisor sandbox, who's
-  running in it right now, and how many sessions it has served.
-- **Restore queue**: agents waiting for a free worker when demand exceeds the
-  pool (substrate rejects rather than queues, so the retry queue is rendered
-  from client reports).
-- **Object storage shelf**: every suspended agent as a zstd snapshot, with
-  per-agent snapshot counts.
-- **Chips that move**: agents physically fly storage → queue → worker → storage
-  as they restore, run, and checkpoint.
-- **Telemetry**: reserved capacity (workerpool slots × unit) vs. the dotted
-  "if these were all always-on pods" line, agents-active, and pool capacity
-  over time. Reservation is the honest comparison: idle pods use ~no CPU but
-  reserve it forever.
-- **Click into an agent**: a drawer with that agent's stream — prompts in,
-  replies out with latency, errors verbatim, restores and checkpoints.
-- **Controls that are real**: workers +/- runs `kubectl scale workerpool`,
-  AUTOSCALE is a demand-driven scaler acting on the real CR, RESET POOL
-  recovers wedged workers, STOP DEMO halts all traffic generation.
+- **Worker pools**: one labelled row per WorkerPool. Each bay is one actor
+  *slot*: a Substrate 1.0 worker pod hosts as many actors as its capacity
+  (pod limits) fits at each actor's runtime limits. Every chat is its own
+  Session and actor, so one agent can hold several bays at once: its chip
+  sits on one, and each parallel session gets a dashed `#2`, `#3` chip on its
+  own bay. "N busy" counts bays the inventory says hold an actor. A pool with
+  no worker pods is drawn as **NO WORKERS** and turns the banner red.
+- **Restore queue**: requests waiting for a slot. Substrate 1.0 *parks* them in
+  atenet-router for its parking budget (`atenetRouter.requestParking.budget`:
+  5 s on the rc2 chart, 60 s on the 1.0.0 chart; Scope reads the live value
+  from the router ConfigMap and quotes it), then the kagent gateway answers
+  "input was not accepted; retry"; Scope shows both layers (parked in router /
+  client retry),
+  one chip per waiting **chat** (a second chat for a busy agent queues too),
+  plus the router's parking gauge and the router / scheduler failure counts.
+  Those count from 0 when the page loads, and again from START and from each
+  SURGE, never from an old rehearsal (pod lifetime totals are in the tooltip).
+  Parking from clients Scope did not send is labelled as such.
+- **Object storage shelf**: every suspended agent as a snapshot, with
+  per-agent snapshot counts (`1 snapshot`, `N snapshots`).
+- **👻 Ghosts**: Substrate 1.0 can leave an actor stuck in Resuming after a
+  cancelled restore, holding a worker slot (seen on rc2; the 1.0.0 chart ships
+  the same agentgateway router image and the same ateapi code path, so a
+  bigger parking budget makes it rarer, not impossible). An actor Resuming on
+  a bay for over 20 s gets
+  a 👻 badge (and the pool row a ghost count), the feed says
+  `👻 <agent> stuck Resuming for Ns — RESET POOL frees it`, its time is not
+  counted as work on the Fairness tab, and RESET POOL bounces every pool that
+  holds one and logs when it is cleared.
+- **Chips that move**: agents fly storage → queue → slot → storage as they
+  restore, run, and checkpoint.
+- **Telemetry**: what the worker pods reserve vs. the dotted "if these were
+  all always-on pods" line, agents active, slot occupancy, fairness, with the
+  newest sample as one line of numbers next to the tabs (`reserved 500m vs
+  always-on 1800m (3.6×)`). Every assumption is printed under the chart.
+- **Click into an agent**: prompts in, replies out with latency, restores onto
+  a named pod/slot, checkpoints, errors verbatim, and a box to talk to it.
+  Chats started in the kagent UI (or anywhere else) show up too. What was
+  replayed from before the page loaded sits under a divider, newest few only.
+- **Session view**: VIEW: AGENTS / SESSIONS (or `?group=session`), see below.
+- **Controls that are real**: per-pool +/- runs `kubectl scale workerpool`,
+  AUTOSCALE scales the real CR on demand, RESET POOL restarts the worker
+  Deployment, STOP DEMO halts every billable chat.
+- **Fails loudly**: if the controller is unreachable, is an older kagent, or
+  returns an empty inventory, a red banner says exactly what is wrong. If the
+  browser loses Scope itself (server down, network blip, laptop sleep), the
+  badge turns DISCONNECTED or STALE, the board greys out, and it recovers by
+  itself when Scope is back.
 
-## Quickstart
+## Version pins
 
-Requirements: node >= 18, `kubectl` pointed at a cluster running Agent
-Substrate. No npm install — the tool has zero dependencies.
-
-```bash
-git clone https://github.com/themsquared/substrate-scope.git
-cd substrate-scope
-
-node server.mjs            # simulated mode: no cluster needed, full animation
-node server.mjs --live     # live mode: watches your current kubectl context
-```
-
-Open http://localhost:8123.
-
-## Live-mode sources
-
-The server picks a data source automatically (`--source kagent|crd` to force):
-
-| Source | Requires | What you see |
+| Component | Validated live (kind, 2026-11-04) | Ported to (source review, 2026-11-06) |
 | --- | --- | --- |
-| `kagent` | [kagent](https://kagent.dev/) >= 0.9.7 with substrate enabled | Everything: per-actor runtime state and worker assignments from ateapi (via the kagent controller's `/api/substrate/status`), chats ingested from kagent's sessions API into the per-agent drawer, SURGE, and a port-forwarded kagent UI at :8001. |
-| `crd` | any Agent Substrate cluster | WorkerPools, live worker pods, ActorTemplates with golden-snapshot phase, real scaling and autoscaling. Per-session actor state (which actor is on which worker right now) lives in ateapi (gRPC + JWT) and is not visible from CRDs. |
+| kagent (controller, UI, CLI, Helm charts `oci://ghcr.io/kagent-dev/kagent/helm/{kagent-crds,kagent}`) | `1.0.0-rc2` (git `4a5c758`) | `1.0.0-rc3` (git `3548b7a`) |
+| Agent Substrate (Helm charts `oci://ghcr.io/kagent-dev/substrate/helm/{substrate-crds,substrate-podcert,substrate}`; 1.0.0 adds `substrate-atelet`) | `1.0.0-rc2` (upstream `v1.0.0-rc.2`) | `1.0.0` (kagent-dev fork `563df06`; upstream `v1.0.0` is `b34fbee`) |
+| Worker image | `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0-rc2` | `ghcr.io/kagent-dev/substrate/ateworker-gvisor:v1.0.0` |
+| atenet-router | `cr.agentgateway.dev/agentgateway:v1.7.0` (digest `60216aaf…`) | same image, same digest |
+| Kubernetes | kind `v0.33.0`, node image `kindest/node:v1.37.0` | same |
+| Model | Anthropic `claude-haiku-4-5` (`ModelConfig default-model-config`) | same |
+| node | >= 20.3 (`AbortSignal.any`; tested on 25.2.1); zero npm dependencies | same |
 
-**Contributions welcome**: a direct ateapi adapter would give `crd`-class
-clusters the full experience. The ateapi `Control` service already exposes
-`ListActors` and `ListWorkers` (see
-[`pkg/proto/ateapipb/ateapi.proto`](https://github.com/agent-substrate/substrate/blob/main/pkg/proto/ateapipb/ateapi.proto));
-what's needed is the gRPC client + ServiceAccount JWT wiring.
+**What "ported" means here.** The rc2 column ran end to end on a cluster. For
+kagent 1.0.0-rc3 + Substrate 1.0.0 this build was checked against the release
+sources and the published charts, not yet against a live rc3 cluster:
 
-## Load generation (kagent clusters)
+- `lib/schema.json` is regenerated from the rc3 protos. Its diff against rc2
+  is one field, `DeleteSessionRequest.force` (bool). No message, enum or
+  method was added, renamed or removed in the packages Scope uses.
+- Every controller file Scope talks to is byte-identical rc2 → rc3:
+  `grpcserver/grpcweb.go` and `system.go` (SystemService inventory),
+  `a2agateway/http.go` (`POST /agents/{ns}/{name}`, `-32004` / `-32001`),
+  `utils/a2a_version.go` (`A2A-Version: 1.0`). SessionService Create and
+  List are unchanged; Delete gained `force`.
+- One behavioural change in rc3's `session/interactions.go`: a retried
+  message with the same `messageId` inside an existing session now returns
+  the saved task instead of opening another. Scope never reuses a messageId
+  inside a session (`converse()` numbers each attempt), so nothing changes.
+- The kagent chart values are identical rc2 → rc3 outside comments
+  (`runtimeDefaults` cpu 1 / memory 1Gi still sizes the bays).
+- The Substrate 1.0.0 chart raises the router's parking budget default from
+  `5s` to `60s` and adds `requestTimeout: 60s`; `kagent install` sets
+  neither. Scope and the preflight read the live value instead of assuming
+  one. On a default 1.0.0 install a pool-full chat waits up to 60 s before
+  the gateway answers `-32004`, so the client-retry lane fills much later.
+- The Prometheus metric names come from the agentgateway image, which the
+  1.0.0 chart pins at the same digest as rc2.
 
-`stimulate.mjs` drives real chats at SandboxAgents so the board moves:
+Run `deploy/preflight.sh` on an rc3 cluster before trusting any of this on
+stage; it prints the kagent version and the parking budget it found.
+
+Scope 0.1 (git history before this port) targets kagent 0.10 + Substrate 0.0.9.
+Pointed at a 0.10 controller this build detects it and draws the board
+read-only with a warning.
+
+## Quickstart (kind + kagent 1.0.0-rc3, or rc2)
 
 ```bash
-node stimulate.mjs --budget 300     # stop after 300 chats (spend-capped)
-node stimulate.mjs --oversub 6 --load 0.9
+# 1. a kind cluster prepared for Substrate (local registry, gVisor-ready nodes)
+git clone --branch v1.0.0 https://github.com/agent-substrate/substrate.git   # v1.0.0-rc.2 for an rc2 rig
+KIND_CLUSTER_NAME=substrate-day substrate/hack/create-kind-cluster.sh
+
+# 2. kagent with Substrate, via the kagent CLI: release asset kagent-<os>-<arch> from
+#    github.com/kagent-dev/kagent/releases/tag/v1.0.0-rc3 (pairs with Substrate 1.0.0 and
+#    installs atelet as its own substrate-atelet release) — or v1.0.0-rc2 for an rc2 rig
+cat > kagent-cli-config.yaml <<'EOF'
+install:
+  defaultModelProvider: Anthropic
+EOF
+export ANTHROPIC_API_KEY=...            # read it from a file; never paste it in a shared terminal
+kagent --config kagent-cli-config.yaml install
+
+# 3. size the worker pods so the pool can fill (see "Worker sizing")
+kubectl --context kind-substrate-day patch workerpool.ate.dev kagent-default -n kagent --type merge \
+  -p '{"spec":{"template":{"resources":{"requests":{"cpu":"250m","memory":"512Mi"},"limits":{"cpu":"2","memory":"2304Mi"}}}}}'
+kubectl --context kind-substrate-day scale workerpool.ate.dev kagent-default -n kagent --replicas=2
+
+# 4. the demo fleet: 13 agents on the built-in `kagent` Harness
+git clone https://github.com/themsquared/substrate-scope.git && cd substrate-scope
+kubectl --context kind-substrate-day apply --dry-run=server -f deploy/fleet.yaml
+kubectl --context kind-substrate-day apply -f deploy/fleet.yaml
+kubectl --context kind-substrate-day wait --for=condition=Ready agents.api.kagent.dev \
+  -n kagent -l demo=substrate-scope --timeout=300s
+
+# 5. run it
+KUBE_CONTEXT=kind-substrate-day node server.mjs --live     # http://127.0.0.1:8123
+KUBE_CONTEXT=kind-substrate-day deploy/preflight.sh        # before you go on stage
 ```
 
-Flags: `--budget N` stop after N chats and flip the board's STOP DEMO switch;
-`--oversub N` in-flight beyond the pool size, makes the queue visible
-(default 4); `--load 0..1` fraction of long-form prompts (default 0.75);
-`--concurrency N` pin in-flight instead of auto-sizing to the pool.
+`node server.mjs` without `--live` is a fully simulated board: no cluster needed.
 
-Every chat is real: a genuine actor restore, an LLM turn, a checkpoint. The
-per-agent drawer shows each prompt and reply, tagged by source.
+Scope listens on **127.0.0.1 only**: its POST endpoints send billable chats
+and scale pools. `HOST=0.0.0.0` shares the board on a LAN (every POST is
+logged with its source address; POSTs from another site's page are refused).
+
+Scope port-forwards `svc/kagent-controller` and `svc/kagent-ui` itself, each to
+a free local port (printed at start; the board's header links the kagent UI).
+A respawned forward (pod restart, dropped connection) keeps its port; set
+`KAGENT_API_PORT` / `KAGENT_UI_PORT` to pin them across Scope restarts too.
+The forwards run under a small `sh` guard, so they die with Scope even on
+`kill -9`. Set `KAGENT_API=http://127.0.0.1:8083` to use your own forward
+instead.
+
+STOP DEMO, AUTOSCALE and the chat counter are kept in
+`$TMPDIR/substrate-scope-<PORT>.json`: a Scope restarted within 30 minutes
+comes back in the same state (and says so in the console and the feed).
+`SCOPE_START_STOPPED=1` always starts with the demo stopped.
+
+## How live mode reads kagent 1.0
+
+kagent 1.0 removed the controller's REST API (`/api/substrate/status` now answers
+an **empty 200** from a catch-all). Scope speaks the new surfaces directly:
+
+| What | How |
+| --- | --- |
+| Pools, workers, actors, templates | gRPC-Web `kagent.api.v1.SystemService/{GetSubstrateSummary, ListSubstrateActors, ListSubstrateWorkers}` (paged at 100), zero-dep client in `lib/grpcweb.mjs` against `lib/schema.json` |
+| Worker ↔ actor join | `actor.status.worker_assignment.worker_pod` (workers no longer name their actor) |
+| Actor states | `ACTOR_STATE_RESUMING/RUNNING/SUSPENDING/SUSPENDED/CRASHED/…` → Resuming/Running/… |
+| Agent names | generated template names `<agent>-<12 hex>` (16 hex on 0.10) are stripped |
+| Chat | `POST /agents/{ns}/{name}`, JSON-RPC `SendMessage`, header `A2A-Version: 1.0`, no contextId = new Session |
+| Chats from the kagent UI | gRPC-Web `SessionService/ListSessions` + A2A `ListTasks` (per agent, `statusTimestampAfter`) |
+| Agent → pool | `agents.api.kagent.dev` `spec.harnessRef` → `harnesses.api.kagent.dev` `spec.substrate.workerPoolRef` (kubectl) |
+| Actor size | controller ConfigMap `runtimeDefaults` (limits, default cpu 1 / memory 1Gi) |
+| Parking / capacity | Prometheus via the API server pod proxy: `agentgateway_substrate_request_parking_active` (atenet-router :15020), `agentgateway_atenet_router_route_duration_seconds_count{ate_router_outcome}`, `ate_scheduler_assignment_duration_seconds_count{ate_scheduler_outcome="no_capacity"}` (ate-api-server :9090) |
+| Parking budget | ConfigMap `atenet-router-agentgateway-config` in `ate-system` (`requestParking.budget`, `requestTimeout`; kubectl), shown in the feed and in `/status` as `router.budget` |
+| Worker CPU / memory | kubelet `stats/summary` through the API server (no metrics-server) |
+
+Regenerate the schema for another release with
+`python3 tools/gen-schema.py <FileDescriptorSet> > lib/schema.json`
+(see the script header for building the descriptor set from kagent's `proto/`).
+The checked-in schema is from kagent `v1.0.0-rc3`; rc2's differs only by
+`DeleteSessionRequest.force`, so one file serves both.
+
+## Worker sizing
+
+A Substrate 1.0 worker reports its capacity from its pod **limits** (downward
+API). Without limits it advertises the whole node (12 CPUs / 31 GiB on the test
+VM), i.e. ~12 actor slots per pod, and a demo pool never fills. Actors are
+placed at their runtime limits (1 CPU / 1 GiB), so `limits: cpu 2, memory
+2304Mi` gives 2 slots per pod (the worker keeps 64 MiB for itself). With 2 pods:
+4 slots for 14 agents. `deploy/preflight.sh` warns about pools without limits.
+To make it permanent set `substrateWorkerPool.template.resources` in the kagent
+Helm values; the `kubectl patch` above is undone by a Helm upgrade.
+
+## Telemetry: what the numbers mean
+
+- **Reserved by worker pods** (solid): the WorkerPool's pod `requests` × running
+  pods, from the cluster. A pool with no requests set falls back to
+  `slots × unit` and says so.
+- **If always-on** (dotted): Ready agents × one always-on pod's requests. kagent
+  1.0 has no always-on agents to measure, so the unit is an explicit, labelled
+  assumption: kagent v0.10.5's default Agent Deployment requests, **100m CPU /
+  384Mi** (`go/core/internal/controller/translator/agent/deployments.go`;
+  limits there were 2000m / 1Gi). Override with `UNIT_CPU_M`, `UNIT_MEM_MI`,
+  `UNIT_SOURCE`.
+- **Actual use** (shaded): kubelet working set / CPU of the worker pods.
+- **Like for like**: both lines cover the same pools. A pool without pod
+  requests has nothing measured to compare, so it is left out of both lines
+  and named in the footnote (unless no pool sets requests; then every pool
+  uses the labelled `slots × unit` fallback).
+- **The crossover is real**: at 250m per worker pod and 100m per always-on
+  agent, the reserved line rises above the dotted one once the pods outnumber
+  agents ÷ 2.5 (19 agents: 8 pods; the default pool's 14 agents alone: 6).
+  A full SURGE with AUTOSCALE ON drives the default pool to 7 pods for about
+  30 s. Show the Telemetry tab after the walk-down, and rehearse it.
+
+## Load generation
+
+`stimulate.mjs` sends real chats to random agents in the default pool. **Always
+set a budget on a paid model.**
+
+```bash
+node stimulate.mjs --budget 20
+node stimulate.mjs --budget 30 --concurrency 8 --load 1
+node stimulate.mjs --pool all --budget 10      # include every pool
+```
+
+Flags: `--budget N` (stop this generator after N chats; the demo keeps
+running), `--halt-demo` (also flip STOP DEMO when the budget is reached),
+`--concurrency N` (else pool slots + `--oversub`, default 3), `--load 0..1`
+(fraction of long-form prompts, default 0.5), `--interval S`, `--hog <agent>`
+and `--hog-share 0..1` (one agent gets that share of chats, all long-form:
+a noisy neighbor for the Fairness tab). It reads the controller address and
+agent list from a running Scope (`/agents`), or from `KAGENT_API` and kubectl.
+
+- STOP DEMO reaches it within ~0.5 s. While a TALK TO IT chat from the drawer
+  is in flight (and 8 s after), it dispatches nothing new.
+- Size the budget for the talk: at ~6 in flight and 3-8 s turns, 20 chats
+  last well under a minute. On stage use `--oversub 0` so it never keeps
+  chats parked in the router ahead of TALK TO IT (parking has no priority).
+- If Scope's controller port-forward moves (Scope or controller restart), it
+  picks up the new address from Scope. A turn whose connection died mid-send
+  is looked up by messageId (A2A ListTasks) and reported with its real
+  outcome; Scope does the same for its own chats.
+- Every chat is exactly one new Session (idle TTL 7 days), however often it
+  is retried: the Session is created up front (`SessionService/CreateSession`,
+  `request_id` = the chat id, named `Scope · stimulator` / `Scope · SURGE` /
+  `Scope · TALK TO IT`) and a pool-full send (-32004,
+  `KAGENT_SEND_NOT_ACCEPTED`) is retried with that contextId. Before, each
+  retry was a fresh SendMessage and made a new Session and actor. `SESSIONS`
+  in the header is the cluster's session count; delete rehearsal sessions
+  before the show.
+- With AUTOSCALE on, pass `--concurrency` (on stage `--concurrency 1 --oversub 0
+  --budget 12`): without it the generator follows the pool's slot count, so
+  the pool it fills never walks down.
+
+## Session view
+
+Contributed by [@nmnellis](https://github.com/nmnellis) (PR #2) and evolved on
+the enterprise board. By default each chip is an agent and its sessions
+collapse into a snapshot count. **VIEW: SESSIONS** (the button toggles
+`?group=session`, which also works as a deep link) gives each conversation its
+own chip, labelled `agent·<session id suffix>`: on kagent 1.0 a Session is one
+Substrate actor (`session-<id>`) and the A2A `contextId` *is* the Session id.
+
+- Each session chip's drawer shows only that conversation. Turns Scope did
+  not see live (an earlier run, the kagent UI, Telegram) are read back from
+  kagent (`GET /session-history`, A2A ListTasks by contextId).
+- TALK TO IT from a session chip continues that session (SendMessage with
+  its contextId); from an agent chip it starts a new one.
+- A waiting chat queues on its own session's chip; a temporary chip for a
+  session the inventory does not list yet leaves when its turn is admitted.
+- Telegram conversations (`📱` prompts, `📱 sent` replies) are marked `📱`
+  on their chip.
+- A cluster keeps every session, so each agent shows its 2 newest sessions
+  (`?sessions=N`, up to 10), plus any on a worker, any with activity in the
+  last 10 minutes (a Telegram conversation: 6 hours), and the open one. The
+  header still counts agents.
 
 ## Autoscaling
 
-The built-in autoscaler (on by default in live mode; `--no-autoscale` to
-disable, or toggle in the UI) is demand-driven, because CPU is the wrong
-signal for this runtime: workers are slot-bound and LLM turns are mostly I/O
-wait. Policy:
+Off at start; toggle AUTOSCALE in the UI. It acts on `SCOPE_AUTOSCALE_POOLS`
+(default `kagent-default`) and counts in replicas, because a pod is several
+slots:
 
 ```
-target      = busy + queued, clamped to [2, 8]
-scale UP    straight to target when queued > 0 for 2 samples, cooldown 8s
-scale DOWN  straight to max(demand over a 30s window) after ~18s of surplus,
+demand      = actors on the pool's workers
+            + max(Scope/stimulate chats waiting for this pool,
+                  atenet-router parked requests while this pool is full)
+target      = ceil(demand / slots per pod), clamped to [SCOPE_AUTOSCALE_MIN, 8]
+floor       a pool below SCOPE_AUTOSCALE_MIN (default 1) replicas is scaled back to it
+scale UP    straight to target when anything waits, cooldown 8s
+scale DOWN  to ceil(peak demand over 30s / slots per pod) after ~18s of surplus,
             cooldown 20s
 ```
 
-Note: `kubectl scale` takes field ownership of `WorkerPool.spec.replicas`;
-subsequent helm upgrades that manage the pool need `--force-conflicts`.
+`kubectl scale` takes field ownership of `WorkerPool.spec.replicas`; a later
+Helm upgrade that manages the pool needs `--force-conflicts`.
+
+## Configuration
+
+| Env | Default | |
+| --- | --- | --- |
+| `KUBE_CONTEXT` | current context | every kubectl call and port-forward is pinned to it |
+| `PORT` | `8123` | |
+| `HOST` | `127.0.0.1` | `0.0.0.0` to serve the board on the network |
+| `KAGENT_API_PORT` / `KAGENT_UI_PORT` | free port | fixed local ports for Scope's port-forwards |
+| `SCOPE_START_STOPPED` | unset | `1` = start with STOP DEMO on |
+| `SCOPE_STATE_FILE` | `$TMPDIR/substrate-scope-<PORT>.json` | where STOP DEMO / AUTOSCALE survive a restart |
+| `KAGENT_API` | own port-forward | controller base URL |
+| `SCOPE_POOL` | `kagent-default` | pool for RESET POOL (plus any pool holding a 👻 ghost), header +/-, SURGE |
+| `SCOPE_SURGE_POOLS` / `SCOPE_AUTOSCALE_POOLS` | `SCOPE_POOL` | comma-separated |
+| `SCOPE_AUTOSCALE_MIN` | `1` | autoscaler floor, in pods (a Substrate 1.0 worker sized at kagent's booking already holds 2 actors) |
+| `SCOPE_MAX_SLOTS` | `8` | bays drawn per worker pod |
+| `SCOPE_CHAT_BUDGET` | `0` (none) | cap on chats Scope itself sends |
+| `UNIT_CPU_M` / `UNIT_MEM_MI` / `UNIT_SOURCE` | `100` / `384` / kagent 0.10.5 | always-on baseline |
 
 ## Endpoints
 
-The server exposes a small HTTP API the UI (and your own tooling) can use:
-`GET /events` (SSE stream), `POST /scale {replicas}`, `POST /reset` (bounce
-wedged workers; snapshots survive), `POST /surge`, `POST /autoscale {on}`,
-`POST /demo {run}` (master kill switch), `POST /activity` and `POST /queue`
-(load-generator reporting).
+`GET /events` (SSE), `GET /status` (snapshot, health, router stats, queue),
+`GET /agents?pool=` (Ready agents + slots), `GET /metrics.json`,
+`POST /scale {pool, replicas}`, `POST /reset {pool}`, `POST /surge`,
+`POST /chat {ns, agent, text, wait, contextId}` (contextId continues that session),
+`GET /session-history?agent=&ctx=` (one session's turns), `POST /autoscale {on}`,
+`POST /demo {run}` (master kill switch; `GET /demo` also says whether a
+presenter chat is in flight), `POST /activity`, `POST /queue` (load-generator
+reporting, one entry per chat).
 
 ## Origin
 
-Built while standing up Agent Substrate with kagent on kind; the full
-write-up (install, autoscaling analysis, and every gotcha with verbatim
-errors) is at
-[webofmike.com/kagent-agent-substrate](https://webofmike.com/kagent-agent-substrate/),
-and the original demo environment lives at
-[themsquared/kagent-substrate-demo](https://github.com/themsquared/kagent-substrate-demo).
+Built while standing up Agent Substrate with kagent on kind; the write-up is at
+[webofmike.com/kagent-agent-substrate](https://webofmike.com/kagent-agent-substrate/).
 
 ## License
 
